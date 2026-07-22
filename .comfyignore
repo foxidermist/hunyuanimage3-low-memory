@@ -1,0 +1,8 @@
+.github/
+patches/
+tools/
+quantization/
+__pycache__/
+*.pyc
+*.pyo
+packages_before_hunyuan_fix.txt
