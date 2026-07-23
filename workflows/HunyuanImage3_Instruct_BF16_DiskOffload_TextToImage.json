@@ -1,4 +1,6 @@
 {
+  "id": "444bfee0-1590-4362-a7bd-f62495d59716",
+  "revision": 0,
   "last_node_id": 3,
   "last_link_id": 2,
   "nodes": [
@@ -10,33 +12,145 @@
         20
       ],
       "size": [
-        440,
-        410
+        430,
+        298
       ],
       "flags": {},
       "order": 0,
       "mode": 0,
-      "inputs": [],
-      "outputs": [
+      "inputs": [
         {
-          "name": "model",
-          "type": "HUNYUAN_INSTRUCT_MODEL",
-          "links": [
-            1
-          ],
-          "slot_index": 0
+          "localized_name": "model_name",
+          "name": "model_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "model_name"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "force_reload",
+          "name": "force_reload",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "force_reload"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "attention_impl",
+          "name": "attention_impl",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "attention_impl"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "moe_impl",
+          "name": "moe_impl",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "moe_impl"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "vram_reserve_gb",
+          "name": "vram_reserve_gb",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "vram_reserve_gb"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "blocks_to_swap",
+          "name": "blocks_to_swap",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "blocks_to_swap"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "moe_drop_tokens",
+          "name": "moe_drop_tokens",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "moe_drop_tokens"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "vae_dtype",
+          "name": "vae_dtype",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_dtype"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "use_disk_offload",
+          "name": "use_disk_offload",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "use_disk_offload"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "disk_offload_dir",
+          "name": "disk_offload_dir",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "disk_offload_dir"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "cpu_memory_limit_gb",
+          "name": "cpu_memory_limit_gb",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "cpu_memory_limit_gb"
+          },
+          "link": null
         }
       ],
-      "title": "1. Full BF16 Loader — CUDA / CPU / Disk",
+      "outputs": [
+        {
+          "localized_name": "model",
+          "name": "model",
+          "type": "HUNYUAN_INSTRUCT_MODEL",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        }
+      ],
+      "title": "1. Hunyuan Instruct Loader - select installed model",
       "properties": {
+        "cnr_id": "hunyuanimage3-low-memory",
+        "ver": "0.1.1",
         "Node name for S&R": "HunyuanInstructLoader"
       },
       "widgets_values": [
-        "HunyuanImage-3.0-Instruct",
+        "HunyuanImage-3.0-Instruct [Models]",
         false,
         "sdpa",
         "eager",
-        8.0,
+        8,
         0,
         true,
         "bfloat16",
@@ -49,51 +163,170 @@
       "id": 2,
       "type": "HunyuanInstructGenerate",
       "pos": [
-        530,
+        560,
         20
       ],
       "size": [
-        560,
-        610
+        570,
+        650
       ],
       "flags": {},
       "order": 1,
       "mode": 0,
       "inputs": [
         {
+          "localized_name": "model",
           "name": "model",
           "type": "HUNYUAN_INSTRUCT_MODEL",
-          "link": 1,
-          "slot_index": 0
+          "link": 1
+        },
+        {
+          "localized_name": "prompt",
+          "name": "prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "bot_task",
+          "name": "bot_task",
+          "type": "COMBO",
+          "widget": {
+            "name": "bot_task"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "system_prompt",
+          "name": "system_prompt",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "system_prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "resolution",
+          "name": "resolution",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "resolution"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "seed",
+          "name": "seed",
+          "type": "INT",
+          "widget": {
+            "name": "seed"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "steps",
+          "name": "steps",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "steps"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "guidance_scale",
+          "name": "guidance_scale",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "guidance_scale"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "flow_shift",
+          "name": "flow_shift",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "flow_shift"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "max_new_tokens",
+          "name": "max_new_tokens",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "max_new_tokens"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "verbose",
+          "name": "verbose",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "verbose"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "vae_tiling",
+          "name": "vae_tiling",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_tiling"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "vae_offload",
+          "name": "vae_offload",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_offload"
+          },
+          "link": null
         }
       ],
       "outputs": [
         {
+          "localized_name": "image",
           "name": "image",
           "type": "IMAGE",
+          "slot_index": 0,
           "links": [
             2
-          ],
-          "slot_index": 0,
-          "shape": 3
+          ]
         },
         {
+          "localized_name": "cot_reasoning",
           "name": "cot_reasoning",
           "type": "STRING",
-          "links": null,
           "slot_index": 1,
-          "shape": 3
+          "links": null
         },
         {
+          "localized_name": "status",
           "name": "status",
           "type": "STRING",
-          "links": null,
           "slot_index": 2,
-          "shape": 3
+          "links": null
         }
       ],
-      "title": "2. Text to Image — Direct Image Mode / 40 Steps",
+      "title": "2. Hunyuan Instruct Text to Image - schema-safe",
       "properties": {
+        "cnr_id": "hunyuanimage3-low-memory",
+        "ver": "0.1.1",
         "Node name for S&R": "HunyuanInstructGenerate"
       },
       "widgets_values": [
@@ -102,8 +335,9 @@
         "dynamic",
         "1024x1024 (1:1 Square)",
         123456789,
+        "randomize",
         40,
-        -1.0,
+        -1,
         2.8,
         2048,
         0,
@@ -115,27 +349,45 @@
       "id": 3,
       "type": "SaveImage",
       "pos": [
-        1160,
-        90
+        1230,
+        120
       ],
       "size": [
-        360,
-        430
+        350,
+        420
       ],
       "flags": {},
       "order": 2,
       "mode": 0,
       "inputs": [
         {
+          "localized_name": "images",
           "name": "images",
           "type": "IMAGE",
-          "link": 2,
-          "slot_index": 0
+          "link": 2
+        },
+        {
+          "localized_name": "filename_prefix",
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_prefix"
+          },
+          "link": null
         }
       ],
-      "outputs": [],
-      "title": "3. Save Generated Image",
+      "outputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "title": "3. Save generated image",
       "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.28.0",
         "Node name for S&R": "SaveImage"
       },
       "widgets_values": [
@@ -161,41 +413,15 @@
       "IMAGE"
     ]
   ],
-  "groups": [
-    {
-      "id": 1,
-      "title": "Experimental Full-BF16 Text to Image",
-      "bounding": [
-        -10,
-        -20,
-        1560,
-        700
-      ],
-      "color": "#3f789e",
-      "font_size": 24,
-      "flags": {}
-    }
-  ],
+  "groups": [],
   "config": {},
   "extra": {
     "ds": {
-      "scale": 0.78,
+      "scale": 0.55,
       "offset": [
-        55,
-        75
+        470,
+        360
       ]
-    },
-    "info": {
-      "fork": "foxidermist/Comfy_HunyuanImage3",
-      "mode": "full BF16 CUDA/CPU/disk offload",
-      "settings": {
-        "vram_reserve_gb": 8,
-        "cpu_memory_limit_gb": 32,
-        "blocks_to_swap": 0,
-        "use_disk_offload": true,
-        "bot_task": "image",
-        "steps": 40
-      }
     }
   },
   "version": 0.4
