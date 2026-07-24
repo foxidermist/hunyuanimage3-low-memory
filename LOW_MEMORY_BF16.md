@@ -1,7 +1,7 @@
 # Experimental Low-Memory BF16 Disk Offload
 
 This document describes the unofficial low-memory loading path added by the
-[foxidermist fork](https://github.com/foxidermist/Comfy_HunyuanImage3) of
+[foxidermist fork](https://github.com/foxidermist/hunyuanimage3-low-memory) of
 `EricRollei/Comfy_HunyuanImage3`.
 
 The goal is to run the full
@@ -93,7 +93,7 @@ files only from a source you trust and review unexpected remote-code changes.
 From the `ComfyUI/custom_nodes` directory:
 
 ```bash
-git clone https://github.com/foxidermist/Comfy_HunyuanImage3.git
+git clone https://github.com/foxidermist/hunyuanimage3-low-memory.git
 ```
 
 Restart ComfyUI after installation.

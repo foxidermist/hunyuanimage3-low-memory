@@ -183,7 +183,7 @@ See [LOW_MEMORY_BF16.md](LOW_MEMORY_BF16.md) before enabling this mode.
 1. **Clone this repository** into your ComfyUI custom nodes folder:
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/foxidermist/Comfy_HunyuanImage3.git
+git clone https://github.com/foxidermist/hunyuanimage3-low-memory.git
 ```
 
 2. **Install dependencies**:

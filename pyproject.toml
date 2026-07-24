@@ -15,9 +15,9 @@ classifiers = [
 dependencies = { file = ["requirements.txt"] }
 
 [project.urls]
-Repository = "https://github.com/foxidermist/Comfy_HunyuanImage3"
-Documentation = "https://github.com/foxidermist/Comfy_HunyuanImage3/blob/main/LOW_MEMORY_BF16.md"
-"Bug Tracker" = "https://github.com/foxidermist/Comfy_HunyuanImage3/issues"
+Repository = "https://github.com/foxidermist/hunyuanimage3-low-memory"
+Documentation = "https://github.com/foxidermist/hunyuanimage3-low-memory/blob/main/LOW_MEMORY_BF16.md"
+"Bug Tracker" = "https://github.com/foxidermist/hunyuanimage3-low-memory/issues"
 
 [tool.comfy]
 PublisherId = "foxidermist"
