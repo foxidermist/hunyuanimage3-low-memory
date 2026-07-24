@@ -1,6 +1,6 @@
 [project]
 name = "hunyuanimage3-low-memory"
-version = "0.1.1"
+version = "0.2.0"
 description = "Unofficial low-memory BF16 CUDA/CPU/disk-offload fork for HunyuanImage-3.0 Instruct"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

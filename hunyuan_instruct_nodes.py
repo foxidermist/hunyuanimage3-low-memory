@@ -21,6 +21,7 @@ compatibility fixes for offloaded HunyuanImage/SigLIP2 modules.
 
 import gc
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -551,13 +552,13 @@ RESOLUTION_LIST = list(INSTRUCT_RESOLUTION_PRESETS.keys())
 def get_gpu_info() -> List[Dict[str, Any]]:
     """
     Get information about available GPUs sorted by VRAM (largest first).
-    
+
     Returns:
         List of dicts with keys: index, name, total_vram_gb, free_vram_gb
     """
     if not torch.cuda.is_available():
         return []
-    
+
     gpus = []
     for i in range(torch.cuda.device_count()):
         props = torch.cuda.get_device_properties(i)
@@ -567,14 +568,14 @@ def get_gpu_info() -> List[Dict[str, Any]]:
             free_vram, _ = torch.cuda.mem_get_info(i)
         except Exception:
             free_vram = total_vram - torch.cuda.memory_allocated(i)
-        
+
         gpus.append({
             "index": i,
             "name": props.name,
             "total_vram_gb": total_vram / (1024**3),
             "free_vram_gb": free_vram / (1024**3),
         })
-    
+
     # Sort by TOTAL VRAM descending (largest GPU first for layer priority)
     gpus.sort(key=lambda x: x["total_vram_gb"], reverse=True)
     return gpus
@@ -586,19 +587,19 @@ def create_device_map_for_instruct(
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Create optimal device_map + max_memory for Instruct model on multi-GPU.
-    
+
     CRITICAL INSIGHT: The MoE dispatch_mask is allocated on whichever device
     a transformer layer executes on. If ANY transformer layer runs on a
     secondary GPU (e.g. 48GB RTX 5000), the dispatch_mask (~6-12GB for
     multi-fusion, ~28GB for think_recaption+CFG) can OOM that GPU.
-    
+
     Therefore, ALL transformer layers must execute on the primary GPU (GPU 0).
     Layers that don't fit on GPU 0 go to CPU — accelerate's CPU-offloaded
     layers execute on main_device (GPU 0), so dispatch_mask is still on GPU 0.
-    
+
     Secondary GPUs only get lightweight pre/post-processing components:
     VAE, vision_model, vision_aligner. These don't create dispatch_masks.
-    
+
     Model structure (HunyuanImage3ForCausalMM):
       COMPUTE (must be on GPU 0 or CPU-offloaded to GPU 0):
         model.layers.0..31    - 32 transformer blocks (dispatch_mask here!)
@@ -612,51 +613,51 @@ def create_device_map_for_instruct(
         time_embed            - time embedding (used every diffusion step)
         time_embed_2          - time embedding 2 (used in final_layer)
         final_layer           - output projection (used every diffusion step)
-      
+
       PRE/POST-PROCESSING (safe to put on secondary GPU):
         vae                   - VAE encoder/decoder (~600MB bf16)
         vision_model          - Siglip2 vision transformer (~800MB bf16)
         vision_aligner        - Light projector (tiny)
-    
+
     Args:
         reserve_min_gb: Minimum GB to reserve on primary GPU for inference.
             Default 30GB covers dispatch_mask (~14GB) + KV cache + activations.
         model_size_gb: Estimated total model size in GB (for budget calculation).
-        
+
     Returns:
         Tuple of (device_map, max_memory) for from_pretrained().
         device_map is an explicit dict mapping module names to devices,
         OR "auto" with max_memory if we can't build an explicit map.
     """
     gpus = get_gpu_info()
-    
+
     if not gpus:
         logger.warning("No CUDA GPUs found, model will load on CPU only")
         return "auto", {"cpu": "200GiB"}
-    
+
     # Log detected GPUs
     logger.info("=" * 60)
     logger.info("GPU Detection for Instruct Model:")
     for gpu in gpus:
         logger.info(f"  GPU {gpu['index']}: {gpu['name']}")
         logger.info(f"    Total: {gpu['total_vram_gb']:.1f}GB, Free: {gpu['free_vram_gb']:.1f}GB")
-    
+
     primary_gpu = gpus[0]  # Sorted by total VRAM descending
     primary_idx = primary_gpu["index"]
     primary_free = primary_gpu["free_vram_gb"]
-    
+
     # Reserve on primary GPU for inference headroom
     reserve_gb = max(reserve_min_gb, primary_gpu["total_vram_gb"] * 0.30)
     primary_budget = max(0, primary_free - reserve_gb)
-    
+
     logger.info(f"  GPU {primary_idx} (PRIMARY): {primary_free:.1f}GB free, "
                f"reserving {reserve_gb:.1f}GB, budget: {primary_budget:.1f}GB")
-    
+
     # Pre/post-processing components that are safe for secondary GPUs.
     # These don't create dispatch_mask tensors and run independently
     # of the transformer forward pass.
     safe_for_secondary = ["vae", "vision_model", "vision_aligner"]
-    
+
     # Compute components that MUST be on GPU 0 (or CPU-offloaded to GPU 0).
     # These are used during every diffusion step and create/consume tensors
     # that must be on the same device as the transformer layers.
@@ -667,32 +668,32 @@ def create_device_map_for_instruct(
         "cached_rope",       # RoPE cache — internal tensors need GPU
         "image_processor",   # No parameters but accelerate may need to map it
     ]
-    
+
     # Estimate component sizes (approximate, in GB)
     # These are rough estimates; the actual sizes depend on quantization
     vae_size_gb = 0.6        # VAE is always bf16 (skipped from quantization)
     vision_size_gb = 0.8     # Siglip2 vision transformer (bf16)
     aligner_size_gb = 0.05   # Light projector (tiny)
     secondary_total_gb = vae_size_gb + vision_size_gb + aligner_size_gb  # ~1.45GB
-    
+
     # Everything else goes to GPU 0 or CPU
     compute_total_gb = model_size_gb - secondary_total_gb
-    
+
     # Check if we have a secondary GPU with enough room for VAE/vision
     secondary_gpu = None
     for gpu in gpus[1:]:  # Skip primary
         if gpu["free_vram_gb"] > secondary_total_gb + 2.0:  # 2GB margin
             secondary_gpu = gpu
             break
-    
+
     # Build explicit device map
     device_map = {}
-    
+
     if secondary_gpu is not None:
         secondary_idx = secondary_gpu["index"]
         logger.info(f"  GPU {secondary_idx} (SECONDARY): hosting VAE + vision "
                    f"(~{secondary_total_gb:.1f}GB, {secondary_gpu['free_vram_gb']:.1f}GB free)")
-        
+
         # Put VAE/vision on secondary GPU
         for component in safe_for_secondary:
             device_map[component] = secondary_idx
@@ -701,29 +702,29 @@ def create_device_map_for_instruct(
         logger.info("  No secondary GPU available — VAE/vision will load on CPU")
         for component in safe_for_secondary:
             device_map[component] = "cpu"
-    
+
     # All compute components go to GPU 0
     for component in compute_components:
         device_map[component] = primary_idx
-    
+
     # Transformer layers: fit as many on GPU 0 as possible, rest to CPU.
     # CPU-offloaded layers execute on main_device (GPU 0) via accelerate hooks,
     # so dispatch_mask is ALWAYS allocated on GPU 0 — never on secondary GPUs.
     num_layers = 32
     layer_size_gb = (compute_total_gb - 3.0) / num_layers  # Subtract non-layer compute (~3GB)
-    
+
     # How many layers fit on GPU 0?
     # Budget for layers = primary_budget - non-layer compute components (~3GB)
     layer_budget_gb = primary_budget - 3.0
     layers_on_gpu = max(1, min(num_layers, int(layer_budget_gb / layer_size_gb)))
     layers_on_cpu = num_layers - layers_on_gpu
-    
+
     for i in range(num_layers):
         if i < layers_on_gpu:
             device_map[f"model.layers.{i}"] = primary_idx
         else:
             device_map[f"model.layers.{i}"] = "cpu"
-    
+
     # Build max_memory for accelerate (needed even with explicit device_map)
     max_memory = {
         primary_idx: int(primary_budget * 1024**3),
@@ -732,7 +733,7 @@ def create_device_map_for_instruct(
     if secondary_gpu is not None:
         secondary_budget = secondary_gpu["free_vram_gb"] - 2.0  # 2GB safety margin
         max_memory[secondary_idx] = int(max(0, secondary_budget) * 1024**3)
-    
+
     logger.info(f"  Layers on GPU {primary_idx}: {layers_on_gpu} "
                f"({layers_on_gpu * layer_size_gb:.1f}GB)")
     if layers_on_cpu > 0:
@@ -741,7 +742,7 @@ def create_device_map_for_instruct(
     logger.info(f"  Inference headroom on GPU {primary_idx}: ~{reserve_gb:.1f}GB "
                f"(for MoE dispatch_mask + KV cache)")
     logger.info("=" * 60)
-    
+
     return device_map, max_memory
 
 
@@ -752,11 +753,11 @@ def create_device_map_for_instruct(
 def _estimate_model_size_gb(model_path: str) -> float:
     """
     Estimate model size in GB from safetensors/bin files on disk.
-    
-    This is the size on disk (compressed for INT8/NF4). The in-memory 
+
+    This is the size on disk (compressed for INT8/NF4). The in-memory
     footprint will be similar for pre-quantized models since they're
     already stored in their quantized format.
-    
+
     Returns:
         Estimated model size in GB, or 80.0 as fallback for INT8.
     """
@@ -767,10 +768,10 @@ def _estimate_model_size_gb(model_path: str) -> float:
                 total_bytes += os.path.getsize(os.path.join(model_path, f))
     except Exception:
         pass
-    
+
     if total_bytes > 0:
         return total_bytes / (1024 ** 3)
-    
+
     # Fallback estimates based on typical model sizes
     logger.warning(f"Could not estimate model size from {model_path}, using default")
     return 80.0  # Conservative INT8 estimate
@@ -779,11 +780,11 @@ def _estimate_model_size_gb(model_path: str) -> float:
 def _fix_int8_module_devices(module: Any, device: torch.device, label: str = "", verbose: int = 1) -> int:
     """
     Fix INT8 weight.CB/SCB after calling module.to(device).
-    
+
     bitsandbytes Linear8bitLt.to() and Module._apply() both fail to move
     weight.CB and weight.SCB to the target device. This function walks all
     child modules and fixes any Linear8bitLt layers.
-    
+
     Returns: number of tensors fixed
     """
     fixed = 0
@@ -791,7 +792,7 @@ def _fix_int8_module_devices(module: Any, device: torch.device, label: str = "",
         from bitsandbytes.nn import Linear8bitLt
     except ImportError:
         return 0
-    
+
     for name, child in module.named_modules():
         if isinstance(child, Linear8bitLt):
             full_name = f"{label}.{name}" if name else label
@@ -827,11 +828,11 @@ def _move_non_block_components_to_gpu(
 ) -> float:
     """
     Move all non-transformer-block components of the model to GPU.
-    
+
     After loading with device_map="cpu", this function moves the embedding,
     vision, timestep, patch, final, and head components to GPU while leaving
     the 32 transformer blocks (model.model.layers) on CPU for BlockSwapManager.
-    
+
     The model structure is:
       HunyuanImage3ForCausalMM:
         .vae                  - VAE encoder/decoder (bf16, needed for encode/decode)
@@ -848,18 +849,18 @@ def _move_non_block_components_to_gpu(
         .model.layers[0..31]  - 32 transformer blocks (LEFT ON CPU for block swap)
         .model.ln_f           - Final layer norm
         .lm_head              - Language model head
-    
+
     Args:
         model: The HunyuanImage3ForCausalMM model loaded on CPU
         target_device: GPU device to move components to
         verbose: Logging verbosity (0=silent, 1=info, 2=debug)
-        
+
     Returns:
         Total GB moved to GPU
     """
     device = torch.device(target_device)
     total_bytes_moved = 0
-    
+
     # Top-level components (on the ForCausalMM wrapper)
     top_level_components = [
         "vae", "vision_model", "vision_aligner",
@@ -868,12 +869,12 @@ def _move_non_block_components_to_gpu(
         "final_layer",
         "cached_rope",  # RoPE cache — no parameters but internal tensors must be on GPU
     ]
-    
+
     # Inner model components (on model.model = HunyuanImage3Model)
     inner_components = [
         "wte", "ln_f",
     ]
-    
+
     # Move top-level components
     for name in top_level_components:
         component = getattr(model, name, None)
@@ -887,7 +888,7 @@ def _move_non_block_components_to_gpu(
             total_bytes_moved += size_bytes
             if verbose >= 2:
                 logger.info(f"  Moved {name} to {device} ({size_bytes / 1024**3:.2f}GB)")
-    
+
     # Move inner model components (skip layers — those are for BlockSwapManager)
     inner_model = getattr(model, 'model', None)
     if inner_model is not None:
@@ -903,7 +904,7 @@ def _move_non_block_components_to_gpu(
                 total_bytes_moved += size_bytes
                 if verbose >= 2:
                     logger.info(f"  Moved model.{name} to {device} ({size_bytes / 1024**3:.2f}GB)")
-    
+
     # Move lm_head (INT8 quantized — needs CB/SCB fix after .to())
     lm_head = getattr(model, 'lm_head', None)
     if lm_head is not None and hasattr(lm_head, 'to'):
@@ -916,34 +917,34 @@ def _move_non_block_components_to_gpu(
         total_bytes_moved += size_bytes
         if verbose >= 2:
             logger.info(f"  Moved lm_head to {device} ({size_bytes / 1024**3:.2f}GB)")
-    
+
     total_gb = total_bytes_moved / 1024**3
     if verbose >= 1:
         logger.info(f"  Moved non-block components to {device}: {total_gb:.2f}GB total")
-    
+
     return total_gb
 
 
 def detect_model_type(model_path: str) -> Dict[str, Any]:
     """
     Detect model type from path name AND config.json.
-    
+
     Reads config.json to detect cfg_distilled and use_meanflow, which
     determine whether CFG (batch=2) is used at inference. This has huge
     VRAM implications:
     - CFG-distilled (Distil): batch=1, single-pass inference
     - Non-CFG (full Instruct): batch=2, ALL tensors doubled (dispatch_mask,
       KV cache, activations) → roughly 2× inference VRAM
-    
+
     Returns:
         dict with keys: is_instruct, is_distil, quant_type, default_steps,
         cfg_distilled, use_meanflow, uses_cfg, cfg_factor
     """
     name_lower = os.path.basename(model_path).lower()
-    
+
     is_instruct = "instruct" in name_lower
     is_distil = "distil" in name_lower
-    
+
     # Detect quantization type from folder name
     if "nf4" in name_lower or "4bit" in name_lower:
         quant_type = "nf4"
@@ -951,7 +952,7 @@ def detect_model_type(model_path: str) -> Dict[str, Any]:
         quant_type = "int8"
     else:
         quant_type = "bf16"
-    
+
     # Read config.json for cfg_distilled and use_meanflow
     # These determine whether CFG batching (batch=2) is used at inference
     cfg_distilled = is_distil  # Fallback: assume distil = cfg_distilled
@@ -967,13 +968,13 @@ def detect_model_type(model_path: str) -> Dict[str, Any]:
             logger.info(f"  Config: cfg_distilled={cfg_distilled}, use_meanflow={use_meanflow}")
     except Exception as e:
         logger.warning(f"  Could not read config.json: {e}, using defaults from folder name")
-    
+
     # CFG factor: determines inference batch multiplier
     # Non-CFG-distilled models use CFG with batch=2 (conditional + unconditional)
     # This DOUBLES all inference tensors: dispatch_mask, KV cache, activations
     uses_cfg = not cfg_distilled
     cfg_factor = 2 if uses_cfg else 1
-    
+
     # Default steps: 8 for Distil, 40 for full Instruct/Base
     # (40 steps is very close in quality to 50, with ~20% faster generation)
     if is_distil:
@@ -982,7 +983,7 @@ def detect_model_type(model_path: str) -> Dict[str, Any]:
         default_steps = 40
     else:
         default_steps = 40
-    
+
     return {
         "is_instruct": is_instruct,
         "is_distil": is_distil,
@@ -999,7 +1000,7 @@ def detect_model_type(model_path: str) -> Dict[str, Any]:
 def tensor_to_pil(image_tensor: torch.Tensor) -> Image.Image:
     """
     Convert ComfyUI image tensor to PIL Image.
-    
+
     ComfyUI format: [B, H, W, C] float 0-1
     PIL format: (H, W, C) uint8 0-255
     """
@@ -1008,29 +1009,29 @@ def tensor_to_pil(image_tensor: torch.Tensor) -> Image.Image:
         img = image_tensor[0]
     else:
         img = image_tensor
-    
+
     # Convert to numpy uint8
     img_np = (img.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
-    
+
     return Image.fromarray(img_np)
 
 
 def tensor_to_temp_path(image_tensor: torch.Tensor, suffix: str = ".png") -> str:
     """
     Convert ComfyUI image tensor to temporary file path.
-    
+
     The Instruct model API expects file paths for input images.
     This creates a temp file that can be passed to the model.
-    
+
     Returns:
         str: Path to temporary image file
     """
     pil_img = tensor_to_pil(image_tensor)
-    
+
     # Create temp file
     fd, path = tempfile.mkstemp(suffix=suffix)
     os.close(fd)
-    
+
     pil_img.save(path)
     return path
 
@@ -1038,18 +1039,18 @@ def tensor_to_temp_path(image_tensor: torch.Tensor, suffix: str = ".png") -> str
 def pil_to_tensor(pil_image: Image.Image) -> torch.Tensor:
     """
     Convert PIL Image to ComfyUI tensor format.
-    
+
     PIL format: (H, W, C) or (H, W) for grayscale
     ComfyUI format: [B, H, W, C] float 0-1
     """
     # Ensure RGB
     if pil_image.mode != "RGB":
         pil_image = pil_image.convert("RGB")
-    
+
     # Convert to numpy then tensor
     img_np = np.array(pil_image).astype(np.float32) / 255.0
     img_tensor = torch.from_numpy(img_np)
-    
+
     # Add batch dimension
     return img_tensor.unsqueeze(0)
 
@@ -1067,12 +1068,12 @@ def cleanup_temp_files(paths: List[str]) -> None:
 def parse_resolution(resolution_name: str) -> Tuple[str, Optional[int], Optional[int]]:
     """
     Parse resolution from dropdown selection.
-    
+
     Returns:
         (mode, height, width) where mode is "auto" or "fixed"
     """
     value = INSTRUCT_RESOLUTION_PRESETS.get(resolution_name, "auto")
-    
+
     if value == "auto":
         return ("auto", None, None)
     else:
@@ -1083,7 +1084,7 @@ def parse_resolution(resolution_name: str) -> Tuple[str, Optional[int], Optional
 def _aggressive_vram_cleanup(model: Any, context: str = "generation") -> None:
     """
     Aggressive VRAM cleanup before generation to maximize free memory.
-    
+
     Clears stale KV cache AND flushes PyTorch's CUDA caching allocator.
     The caching allocator can hold 50-80GB of reserved-but-unused VRAM
     after model loading and block swap setup, causing OOM even when
@@ -1092,13 +1093,13 @@ def _aggressive_vram_cleanup(model: Any, context: str = "generation") -> None:
     # Clear any stale generation cache from previous runs
     if SHARED_UTILS_AVAILABLE and clear_generation_cache:
         clear_generation_cache(model)
-    
+
     # Always run gc + empty_cache regardless of the above
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
-    
+
     # Log VRAM state after cleanup
     if torch.cuda.is_available():
         for i in range(torch.cuda.device_count()):
@@ -1112,19 +1113,19 @@ def _aggressive_vram_cleanup(model: Any, context: str = "generation") -> None:
 
 def _flush_pinned_memory_cache() -> bool:
     """Flush PyTorch's CachingHostAllocator to return pinned pages to OS.
-    
+
     After pinned tensors are freed (refcount → 0), their backing memory
     goes to PyTorch's internal host allocator free list rather than back
     to the OS. This can hold ~93-130GB of 'freed' pinned pages.
-    
+
     This function tries multiple API paths to flush that free list,
     calling cudaFreeHost() on each block → VirtualFree() on Windows.
-    
+
     Returns True if cache was flushed, False if no API available.
     """
     if not torch.cuda.is_available():
         return False
-    
+
     # Try every known API path for flushing the host allocator cache
     api_attempts = [
         ("torch._C._cuda_CachingHostAllocator_emptyCache",
@@ -1134,7 +1135,7 @@ def _flush_pinned_memory_cache() -> bool:
         ("torch.cuda.memory._host_emptyCache",
          lambda: torch.cuda.memory._host_emptyCache()),
     ]
-    
+
     for name, api_call in api_attempts:
         try:
             api_call()
@@ -1144,7 +1145,7 @@ def _flush_pinned_memory_cache() -> bool:
             logger.debug(f"  {name}: not found (AttributeError)")
         except (RuntimeError, TypeError) as e:
             logger.warning(f"  {name}: call failed: {e}")
-    
+
     # Diagnostic: list all potentially relevant torch._C symbols
     host_syms = [s for s in dir(torch._C) if any(
         k in s.lower() for k in ('host', 'pin', 'cachinghost'))]
@@ -1152,14 +1153,14 @@ def _flush_pinned_memory_cache() -> bool:
         logger.info(f"  Available host-related torch._C symbols: {host_syms}")
     else:
         logger.info("  No host/pin/cachinghost symbols found in torch._C")
-    
+
     # Fallback: try to call via ctypes into the PyTorch shared library
     # The C++ function c10::cuda::CachingHostAllocator_emptyCache() is
     # exported from torch_cuda.dll / libtorch_cuda.so
     flushed_via_ctypes = _flush_pinned_via_ctypes()
     if flushed_via_ctypes:
         return True
-    
+
     logger.warning("  CachingHostAllocator.emptyCache() not available — "
                    "pinned memory may not be returned to OS")
     return False
@@ -1167,24 +1168,24 @@ def _flush_pinned_memory_cache() -> bool:
 
 def _flush_pinned_via_ctypes() -> bool:
     """Try to call CachingHostAllocator_emptyCache via ctypes symbol lookup.
-    
+
     PyTorch may not expose this function to Python, but the C++ symbol
     is exported from the shared library. We look for it using ctypes.
     """
     import ctypes
     import sys
     import os
-    
+
     if sys.platform != 'win32':
         return False  # TODO: Linux .so lookup
-    
+
     # Find PyTorch's CUDA shared library
     torch_lib_dir = os.path.dirname(torch.__file__)
     lib_dir = os.path.join(torch_lib_dir, 'lib')
-    
+
     # Candidate DLLs that might export the function
     dll_candidates = ['torch_cuda.dll', 'c10_cuda.dll', 'torch_cuda_cu.dll']
-    
+
     for dll_name in dll_candidates:
         dll_path = os.path.join(lib_dir, dll_name)
         if not os.path.exists(dll_path):
@@ -1209,7 +1210,7 @@ def _flush_pinned_via_ctypes() -> bool:
                     continue
         except OSError:
             continue
-    
+
     logger.debug("  ctypes: could not find CachingHostAllocator_emptyCache in PyTorch DLLs")
     return False
 
@@ -1271,11 +1272,11 @@ def resolve_model_path(model_name: str) -> str:
 class InstructModelCache:
     """
     Simple cache for Instruct models.
-    
+
     Keeps one model loaded at a time to avoid memory issues.
     """
     _instance = None
-    
+
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
@@ -1283,7 +1284,7 @@ class InstructModelCache:
             cls._instance.model_path = None
             cls._instance.model_info = None
         return cls._instance
-    
+
     def get(self, model_path: str) -> Optional[Any]:
         """Get cached model if it matches the requested path."""
         if self.model is not None and self.model_path == model_path:
@@ -1305,23 +1306,23 @@ class InstructModelCache:
             logger.info(f"Using cached Instruct model: {model_path}")
             return self.model
         return None
-    
+
     def put(self, model_path: str, model: Any, model_info: Dict[str, Any]) -> None:
         """Cache a model, clearing any existing cached model."""
         if self.model is not None and self.model_path != model_path:
             self.clear()
-        
+
         self.model = model
         self.model_path = model_path
         self.model_info = model_info
         logger.info(f"Cached Instruct model: {model_path}")
-    
+
     def clear(self) -> None:
         """Clear the cached model and free all RAM/VRAM.
-        
+
         This method carefully breaks all circular references before deleting
         the model to ensure both CPU RAM and GPU VRAM are actually freed.
-        
+
         Without explicit cleanup, these circular refs prevent gc from freeing
         ~80GB+ of transformer block tensors in RAM:
           model → _block_swap_manager → model (via manager.model)
@@ -1330,11 +1331,11 @@ class InstructModelCache:
         """
         if self.model is not None:
             logger.info(f"Clearing cached model: {self.model_path}")
-            
+
             # Track RAM before cleanup
             import psutil
             ram_before = psutil.Process().memory_info().rss / 1024**3
-            
+
             # Step 1: Clean up BlockSwapManager (MUST happen before del model)
             # This breaks circular refs and releases block tensor references
             if hasattr(self.model, '_block_swap_manager'):
@@ -1343,7 +1344,7 @@ class InstructModelCache:
                     manager.cleanup()  # Full cleanup: hooks + refs + streams
                     logger.info("BlockSwapManager cleaned up")
                 self.model._block_swap_manager = None
-            
+
             # Step 2: Unpatch VAE decode closure (holds ref to model)
             try:
                 if SHARED_UTILS_AVAILABLE:
@@ -1357,7 +1358,7 @@ class InstructModelCache:
                     pass
             except Exception as e:
                 logger.debug(f"VAE unpatch during cleanup: {e}")
-            
+
             # Step 2a: Remove external monkey-patches on submodules.
             # Other custom nodes (e.g. seedvr2_videoupscaler) may patch
             # methods on our model's submodules with closures that capture
@@ -1394,7 +1395,7 @@ class InstructModelCache:
             if ext_broken:
                 logger.info(f"  Broke {ext_broken} external monkey-patch "
                             f"closure cells on submodules")
-            
+
             # Step 2b: Cleanly reverse all monkey-patches on the model.
             # RESTORE originals instead of breaking closure cells to avoid
             # corrupting the class for future loads.
@@ -1413,7 +1414,7 @@ class InstructModelCache:
                         pass
             except Exception as e:
                 logger.warning(f"Error during unpatch_hunyuan_generate_image: {e}")
-            
+
             try:
                 try:
                     from .hunyuan_shared import unpatch_pipeline_pre_vae_cleanup
@@ -1422,7 +1423,7 @@ class InstructModelCache:
                 unpatch_pipeline_pre_vae_cleanup(self.model)
             except (ImportError, Exception):
                 pass
-            
+
             # Step 2c: Nuclear gc closure scan — break ANY closure cell
             # that still references this model or its submodules
             _cell_sentinel = None
@@ -1438,7 +1439,7 @@ class InstructModelCache:
             except Exception:
                 pass
             model_module_ids.add(id(model_ref))
-            
+
             for _obj in gc.get_objects():
                 if type(_obj) is not cell_type:
                     continue
@@ -1459,14 +1460,14 @@ class InstructModelCache:
                 logger.info(f"  Nuclear closure scan broke {nuked} cells")
                 gc.collect()
             del model_ref
-            
+
             # Step 3: Clear generation caches (KV cache, etc.)
             if SHARED_UTILS_AVAILABLE and clear_generation_cache:
                 try:
                     clear_generation_cache(self.model)
                 except Exception:
                     pass
-            
+
             # Step 4: Remove any remaining accelerate hooks.
             # Also clean up instance-level `forward` attributes left by
             # remove_hook_from_module — they shadow the class method and
@@ -1486,7 +1487,7 @@ class InstructModelCache:
                 pass
             except Exception:
                 pass
-            
+
             # Step 5: Clear attached metadata (break any remaining refs)
             for attr in ('_hunyuan_info', '_hunyuan_path', '_block_swap_manager'):
                 if hasattr(self.model, attr):
@@ -1494,7 +1495,7 @@ class InstructModelCache:
                         setattr(self.model, attr, None)
                     except Exception:
                         pass
-                    
+
             # Step 6: Free tensor storage in-place (replaces model.to('cpu'))
             # model.to('cpu') would create new CRT heap allocations for every
             # GPU tensor, which Windows never returns to the OS. Instead,
@@ -1510,10 +1511,10 @@ class InstructModelCache:
                     vram_before_gut = torch.cuda.memory_allocated(0)
                     logger.info(f"  VRAM allocated before gutting: "
                                f"{vram_before_gut/1024**3:.1f}GB")
-                
+
                 gpu_freed = 0
                 cpu_freed = 0
-                
+
                 # Phase 1a: Clear bitsandbytes INT8 internals FIRST.
                 # Linear8bitLt stores weight data in weight.CB/SCB and
                 # child.state which param.data= doesn't touch.
@@ -1552,7 +1553,7 @@ class InstructModelCache:
                 if bnb_cleared:
                     logger.info(f"  Cleared {bnb_cleared} bitsandbytes INT8 "
                                f"internal tensors")
-                
+
                 # Phase 1b: Gut registered parameters and buffers
                 for param in self.model.parameters():
                     nbytes = param.data.numel() * param.data.element_size()
@@ -1570,11 +1571,11 @@ class InstructModelCache:
                     else:
                         cpu_freed += nbytes
                     buf.data = torch.empty(0)
-                
+
                 logger.info(f"  Phase 1: {gpu_freed/1024**3:.1f}GB GPU + "
                            f"{cpu_freed/1024**3:.1f}GB CPU from "
                            f"params/buffers/bnb internals")
-                
+
                 # Checkpoint: flush and measure after Phase 1
                 gc.collect()
                 if torch.cuda.is_available():
@@ -1583,7 +1584,7 @@ class InstructModelCache:
                     logger.info(f"  VRAM after Phase 1 + gc: "
                                f"{vram_after_p1/1024**3:.1f}GB "
                                f"(released {(vram_before_gut - vram_after_p1)/1024**3:.1f}GB)")
-                
+
                 # Phase 2: Hunt non-parameter tensor attributes on modules
                 attr_gpu_freed = 0
                 attr_cpu_freed = 0
@@ -1591,7 +1592,7 @@ class InstructModelCache:
                 param_ids = set(id(p) for p in self.model.parameters())
                 buffer_ids = set(id(b) for b in self.model.buffers())
                 skip_ids = param_ids | buffer_ids
-                
+
                 for mod_name, module in self.model.named_modules():
                     for attr_name in list(vars(module).keys()):
                         if attr_name in ('_parameters', '_buffers', '_modules',
@@ -1615,12 +1616,12 @@ class InstructModelCache:
                                 setattr(module, attr_name, None)
                             except Exception:
                                 pass
-                
+
                 if attr_count > 0:
                     logger.info(f"  Phase 2: {attr_gpu_freed/1024**3:.1f}GB GPU + "
                                f"{attr_cpu_freed/1024**3:.1f}GB CPU from "
                                f"{attr_count} module tensor attributes")
-                
+
                 # Phase 3: Nuclear walk — find ALL CUDA tensors reachable from
                 # the model via gc referent traversal. This catches tensors
                 # stored in nested dicts, lists, GenerationConfig, custom
@@ -1631,7 +1632,7 @@ class InstructModelCache:
                     if vram_after_p2 > 1 * 1024**3:  # >1GB still on GPU
                         logger.info(f"  Phase 3: {vram_after_p2/1024**3:.1f}GB "
                                    f"still allocated — hunting reachable tensors...")
-                        
+
                         nuked_gpu = 0
                         nuked_count = 0
                         visited = set()
@@ -1643,7 +1644,7 @@ class InstructModelCache:
                             if obj_id in visited:
                                 continue
                             visited.add(obj_id)
-                            
+
                             if isinstance(obj, torch.Tensor) and obj.device.type == 'cuda':
                                 nb = obj.numel() * obj.element_size()
                                 if nb > 0:
@@ -1651,7 +1652,7 @@ class InstructModelCache:
                                     nuked_count += 1
                                     obj.data = torch.empty(0)
                                 continue  # Don't recurse into tensor internals
-                            
+
                             # Recurse into containers and object attributes
                             try:
                                 if isinstance(obj, dict):
@@ -1662,18 +1663,18 @@ class InstructModelCache:
                                     stack.extend(vars(obj).values())
                             except Exception:
                                 pass
-                        
+
                         del visited
                         if nuked_count:
                             logger.info(f"  Phase 3: Nuked {nuked_count} reachable "
                                        f"CUDA tensors ({nuked_gpu/1024**3:.1f}GB)")
-                        
+
                         gc.collect()
                         torch.cuda.empty_cache()
                         vram_after_p3 = torch.cuda.memory_allocated(0)
                         logger.info(f"  VRAM after Phase 3 + gc: "
                                    f"{vram_after_p3/1024**3:.1f}GB")
-                
+
                 # Final summary
                 if torch.cuda.is_available():
                     vram_final = torch.cuda.memory_allocated(0)
@@ -1682,24 +1683,24 @@ class InstructModelCache:
                                f"{total_vram_released/1024**3:.1f}GB "
                                f"({vram_before_gut/1024**3:.1f} → "
                                f"{vram_final/1024**3:.1f}GB)")
-                
+
             except Exception as e:
                 logger.warning(f"  Tensor gutting error: {e}")
                 import traceback
                 traceback.print_exc()
-            
+
             # Step 7: Delete model and clear cache state
             del self.model
             self.model = None
             self.model_path = None
             self.model_info = None
-            
+
             # Step 8: Aggressive garbage collection + VRAM release
             # Multiple rounds to handle nested reference cycles
             gc.collect()
             gc.collect()
             gc.collect()
-            
+
             if torch.cuda.is_available():
                 # Diagnostic: check reserved vs allocated before empty_cache
                 alloc_before = torch.cuda.memory_allocated(0) / 1024**3
@@ -1709,11 +1710,11 @@ class InstructModelCache:
                 logger.info(f"  Pre-empty_cache: allocated={alloc_before:.1f}GB, "
                            f"reserved={reserved_before:.1f}GB, "
                            f"CUDA free={free_before_gb:.1f}GB")
-                
+
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-                
+
                 alloc_after = torch.cuda.memory_allocated(0) / 1024**3
                 reserved_after = torch.cuda.memory_reserved(0) / 1024**3
                 free_after, _ = torch.cuda.mem_get_info(0)
@@ -1721,18 +1722,18 @@ class InstructModelCache:
                 logger.info(f"  Post-empty_cache: allocated={alloc_after:.1f}GB, "
                            f"reserved={reserved_after:.1f}GB, "
                            f"CUDA free={free_after_gb:.1f}GB")
-                
+
                 if reserved_after > 1.0:
                     # Reserved pool didn't release — try nuclear options
                     logger.warning(f"  empty_cache left {reserved_after:.1f}GB reserved!")
-                    
+
                     # Option A: Reset the CUDA caching allocator entirely
                     # This forces ALL reserved memory back to CUDA
                     try:
                         torch.cuda.memory.empty_cache()  # redundant but try both paths
                     except Exception:
                         pass
-                    
+
                     # Option B: Force a CUDA context reset on all devices
                     # by creating and immediately destroying a small tensor
                     for i in range(torch.cuda.device_count()):
@@ -1741,12 +1742,12 @@ class InstructModelCache:
                             del tmp
                         except Exception:
                             pass
-                    
+
                     gc.collect()
                     torch.cuda.synchronize()
                     torch.cuda.empty_cache()
                     torch.cuda.synchronize()
-                    
+
                     reserved_final = torch.cuda.memory_reserved(0) / 1024**3
                     free_final, _ = torch.cuda.mem_get_info(0)
                     logger.info(f"  After nuclear: reserved={reserved_final:.1f}GB, "
@@ -1775,22 +1776,22 @@ _instruct_cache = InstructModelCache()
 class HunyuanInstructLoader:
     """
     Load HunyuanImage-3.0-Instruct or Instruct-Distil model.
-    
+
     These models support all features of the base model plus:
     - Built-in prompt enhancement (no external API needed)
     - Chain-of-Thought (CoT) reasoning
     - Image-to-Image editing
     - Multi-image fusion (up to 3 images)
     - Block swap for all quant types (NF4, INT8, BF16)
-    
+
     The Distil variant uses only 8 inference steps vs 50 for full Instruct.
     """
-    
+
     CATEGORY = "Hunyuan/Instruct"
     FUNCTION = "load_model"
     RETURN_TYPES = ("HUNYUAN_INSTRUCT_MODEL",)
     RETURN_NAMES = ("model",)
-    
+
     @classmethod
     def IS_CHANGED(cls, force_reload=False, **kwargs):
         if force_reload:
@@ -1805,11 +1806,11 @@ class HunyuanInstructLoader:
         except (StopIteration, Exception):
             return float("nan")
         return False
-    
+
     @classmethod
     def INPUT_TYPES(cls):
         model_dirs = get_instruct_model_dirs()
-        
+
         return {
             "required": {
                 "model_name": (model_dirs, {
@@ -1915,7 +1916,7 @@ class HunyuanInstructLoader:
                 }),
             }
         }
-    
+
     def load_model(
         self,
         model_name: str,
@@ -1932,14 +1933,14 @@ class HunyuanInstructLoader:
     ) -> Tuple[Any]:
         """Load the Instruct model (BF16, INT8, or NF4)."""
         from transformers import AutoModelForCausalLM
-        
+
         # Resolve model path (handles both models_dir and external locations)
         model_path = resolve_model_path(model_name)
-        
+
         # Validate path exists
         if not os.path.exists(model_path):
             raise ValueError(f"Model path does not exist: {model_path}")
-        
+
         # Check cache
         if not force_reload:
             cached = _instruct_cache.get(model_path)
@@ -1949,45 +1950,45 @@ class HunyuanInstructLoader:
             logger.info("Force reload: cleaning up previous model...")
             import psutil
             ram_before = psutil.Process().memory_info().rss / 1024**3
-            
+
             # Step 1: Our cache clear — breaks circular refs (9-step cleanup)
             _instruct_cache.clear()
-            
+
             # Step 2: Multiple gc rounds to collect broken cycles
             gc.collect()
             gc.collect()
             gc.collect()
-            
+
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            
+
             # Step 3: Final gc (orphan hunt removed — it was destroying
             # other models' parameters across the process)
             gc.collect()
             gc.collect()
-            
+
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            
+
             # Force Windows to return freed memory to OS
             try:
                 from .hunyuan_shared import force_windows_memory_release
             except ImportError:
                 from hunyuan_shared import force_windows_memory_release
             force_windows_memory_release()
-            
+
             ram_after = psutil.Process().memory_info().rss / 1024**3
             logger.info(f"  Force reload cleanup: RAM {ram_before:.1f}GB → {ram_after:.1f}GB "
                        f"(freed {ram_before - ram_after:.1f}GB)")
-        
+
         # Detect model type (includes quant_type and CFG detection from config.json)
         model_info = detect_model_type(model_path)
         quant_type = model_info["quant_type"]
         uses_cfg = model_info.get("uses_cfg", False)
         cfg_factor = model_info.get("cfg_factor", 1)
-        
+
         logger.info(f"Loading Instruct model: {model_name}")
         logger.info(f"  Path: {model_path}")
         logger.info(f"  Type: {model_info['model_type']}")
@@ -2005,7 +2006,7 @@ class HunyuanInstructLoader:
                 f"{LOW_VRAM_RESERVE_GIB:.1f} GiB."
             )
             vram_reserve_gb = LOW_VRAM_RESERVE_GIB
-        
+
         # CRITICAL: Full Instruct models (cfg_distilled=False) use CFG with batch=2.
         # This DOUBLES all inference tensors:
         #   - MoE dispatch_mask: ~14GB (image) → ~28GB, or ~28GB (think) → ~56GB
@@ -2017,7 +2018,7 @@ class HunyuanInstructLoader:
             logger.info(f"    All inference tensors are DOUBLED vs Distil models.")
             logger.info(f"    dispatch_mask for 'image' mode: ~8GB (vs ~4GB for Distil)")
             logger.info(f"    dispatch_mask for 'think_recaption': ~56GB (vs ~28GB for Distil)")
-            
+
             # Auto-boost vram_reserve if user left it at default and it's too low for CFG.
             # For CFG models, 30GB reserve is barely enough for bot_task=image at 1024x1024.
             # We recommend at least 40GB for safety.
@@ -2037,7 +2038,7 @@ class HunyuanInstructLoader:
                 logger.info(f"    TIP: Use blocks_to_swap > 0 to free more VRAM for CFG inference.")
         else:
             logger.info(f"  CFG-distilled model: inference uses batch=1 (efficient)")
-        
+
         if quant_type in ("bf16", "int8") and blocks_to_swap == 0:
             logger.info(f"  VRAM reserve: {vram_reserve_gb:.1f}GB (for MoE dispatch_mask + inference)")
         if blocks_to_swap > 0:
@@ -2049,16 +2050,16 @@ class HunyuanInstructLoader:
                 logger.warning(f"  ⚠ CFG model with only {blocks_to_swap} blocks swapped. "
                              f"For INT8 CFG inference, recommend blocks_to_swap >= 10-15 "
                              f"to leave enough VRAM for the doubled dispatch_mask.")
-        
+
         # Clear VRAM before loading
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
-        
+
         # Load model with type-specific strategy
         start_time = time.time()
-        
+
         if quant_type == "nf4":
             # NF4 pre-quantized models: ~24GB. Strategy depends on blocks_to_swap.
             if blocks_to_swap > 0 and BLOCK_SWAP_AVAILABLE:
@@ -2120,11 +2121,11 @@ class HunyuanInstructLoader:
             apply_nf4_transformers_compat(model)
 
             model_info["is_moveable"] = True
-            
+
         elif quant_type == "int8":
             # INT8 pre-quantized models: ~80GB. Strategy depends on blocks_to_swap.
             logger.info("Loading pre-quantized INT8 Instruct model...")
-            
+
             if blocks_to_swap > 0 and BLOCK_SWAP_AVAILABLE:
                 # Block swap mode: load entirely to CPU, then manually place
                 # non-block components on GPU. BlockSwapManager handles the
@@ -2172,12 +2173,12 @@ class HunyuanInstructLoader:
                 #    If we can't fit all layers on GPU(s), fall back to block swap
                 #    recommendation.
                 model_size_gb = _estimate_model_size_gb(model_path)
-                
+
                 if torch.cuda.is_available():
                     free_bytes, total_bytes = torch.cuda.mem_get_info(0)
                     free_gb = free_bytes / 1024**3
                     headroom_after_load = free_gb - model_size_gb
-                    
+
                     logger.info(f"  INT8 model size: ~{model_size_gb:.1f}GB")
                     logger.info(f"  GPU 0 free: {free_gb:.1f}GB, "
                                f"headroom after load: {headroom_after_load:.1f}GB, "
@@ -2185,7 +2186,7 @@ class HunyuanInstructLoader:
                 else:
                     free_gb = 0
                     headroom_after_load = -1
-                
+
                 if headroom_after_load >= vram_reserve_gb:
                     # Model fits on single GPU with good headroom — best case.
                     logger.info(f"  INT8 fits on single GPU with {headroom_after_load:.1f}GB "
@@ -2225,12 +2226,12 @@ class HunyuanInstructLoader:
                     # or recommend block swap.
                     logger.info(f"  INT8 model ({model_size_gb:.1f}GB) exceeds GPU 0 free space "
                                f"({free_gb:.1f}GB). Building explicit device map...")
-                    
+
                     explicit_map, max_memory = create_device_map_for_instruct(
                         reserve_min_gb=vram_reserve_gb,
                         model_size_gb=model_size_gb,
                     )
-                    
+
                     # INT8 can't use CPU entries — remap any "cpu" entries to GPU 0.
                     # This may cause OOM at load time, but it's the only option
                     # without block swap. We warn the user.
@@ -2242,11 +2243,11 @@ class HunyuanInstructLoader:
                             gpus = get_gpu_info()
                             primary_idx = gpus[0]["index"] if gpus else 0
                             explicit_map[key] = primary_idx
-                    
+
                     # Remove CPU from max_memory for INT8 and give GPUs more room
                     max_memory.pop("cpu", None)
                     max_memory["cpu"] = "0GiB"
-                    
+
                     model = AutoModelForCausalLM.from_pretrained(
                         model_path,
                         device_map=explicit_map,
@@ -2259,10 +2260,10 @@ class HunyuanInstructLoader:
                         low_cpu_mem_usage=True,
                     )
                 model_info["is_moveable"] = False
-            
+
         else:
             # BF16 model: ~160GB. Strategy depends on blocks_to_swap.
-            
+
             if blocks_to_swap > 0 and BLOCK_SWAP_AVAILABLE:
                 # Block swap mode: load entirely to CPU, then manually place
                 # non-block components on GPU. BlockSwapManager handles the
@@ -2334,7 +2335,7 @@ class HunyuanInstructLoader:
                         moe_drop_tokens=moe_drop_tokens,
                     )
                 model_info["is_moveable"] = False
-        
+
         # Log actual device placement
         if hasattr(model, 'hf_device_map'):
             devices_used = set(str(v) for v in model.hf_device_map.values())
@@ -2343,7 +2344,7 @@ class HunyuanInstructLoader:
             if disk_modules:
                 logger.info(f"  SSD disk offload active: {len(disk_modules)} modules mapped to disk")
                 logger.info(f"  Offload directory: {model_info.get('offload_dir', disk_offload_dir)}")
-        
+
         # Load tokenizer.  The official Instruct config currently omits
         # ``model_version`` while its remote ``load_tokenizer`` implementation
         # unconditionally reads ``self.config.model_version``.  Transformers 4.x
@@ -2400,23 +2401,23 @@ class HunyuanInstructLoader:
                 patch_dynamic_cache_dtype()
             if patch_static_cache_lazy_init:
                 patch_static_cache_lazy_init()
-            
+
             # CRITICAL: Fix upstream to_device() to handle dict inputs.
             # Without this, image editing fails because the vision encoder's
             # attention_mask stays on CPU while the model runs on CUDA.
             if patch_to_device_for_instruct:
                 patch_to_device_for_instruct(model)
-            
+
             # CRITICAL: Apply pre-VAE cleanup patch to clear KV cache before VAE decode
             # This prevents OOM during VAE decode by freeing transformer cache first
             if patch_pipeline_pre_vae_cleanup:
                 patch_pipeline_pre_vae_cleanup(model, enabled=True)
                 logger.info("Applied pre-VAE memory cleanup patch")
-            
+
             # Fix HunyuanStaticCache device mismatch on multi-GPU setups
             if patch_hunyuan_static_cache_device:
                 patch_hunyuan_static_cache_device(model)
-        
+
         # Setup block swap for models with blocks_to_swap > 0
         # Works for NF4 (proven), INT8 (Int8Params.to() supports device movement),
         # and BF16 (standard tensor .to()). For INT8/BF16, the model was loaded
@@ -2432,21 +2433,21 @@ class HunyuanInstructLoader:
             block_swap_manager = BlockSwapManager(model, swap_config, target_device="cuda:0")
             block_swap_manager.setup_initial_placement()
             block_swap_manager.install_hooks()
-            
+
             summary = block_swap_manager.get_memory_summary()
             logger.info(f"  Block swap active: {summary['blocks_on_gpu']} on GPU, "
                        f"{summary['blocks_on_cpu']} on CPU")
             logger.info(f"  VRAM saved: ~{summary['cpu_memory_gb']:.1f}GB")
             logger.info(f"  Block size: ~{summary['gb_per_block']:.2f}GB each")
             logger.info(f"  Quality is NOT affected — only memory management changes")
-            
+
             # Clean up stale hf_device_map from device_map="cpu" loading.
             # After block swap setup, we manage device placement ourselves.
             # The stale map would confuse accelerate and logging.
             if hasattr(model, 'hf_device_map'):
                 delattr(model, 'hf_device_map')
                 logger.debug("  Removed stale hf_device_map (block swap manages placement)")
-            
+
             # Remove any accelerate dispatch hooks that device_map="cpu" may have installed.
             # With device_map="cpu", accelerate might install minimal hooks even though
             # everything is on CPU. Our block swap hooks replace them.
@@ -2467,7 +2468,7 @@ class HunyuanInstructLoader:
                 pass
             except Exception as e:
                 logger.debug(f"  Note: could not clean accelerate hooks: {e}")
-            
+
         elif blocks_to_swap > 0 and not BLOCK_SWAP_AVAILABLE:
             logger.warning("Block swap requested but hunyuan_block_swap module not available!")
 
@@ -2497,10 +2498,10 @@ class HunyuanInstructLoader:
                 logger.info(f"  Accelerate hooks remaining: {has_hooks}")
             except Exception as e:
                 logger.warning(f"  Device diagnostic failed: {e}")
-        
+
         elapsed = time.time() - start_time
         logger.info(f"Model loaded in {elapsed:.1f}s")
-        
+
         # Log memory usage across all GPUs
         if torch.cuda.is_available():
             for i in range(torch.cuda.device_count()):
@@ -2508,18 +2509,18 @@ class HunyuanInstructLoader:
                 if allocated > 0.1:
                     free_bytes, _ = torch.cuda.mem_get_info(i)
                     logger.info(f"GPU {i}: {allocated:.1f}GB allocated, {free_bytes/1024**3:.1f}GB free")
-        
+
         # Attach model info for downstream nodes
         model._hunyuan_info = model_info
         model._hunyuan_path = model_path
-        
+
         # Attach block swap manager if active
         if block_swap_manager is not None:
             model._block_swap_manager = block_swap_manager
-        
+
         # Cache the model
         _instruct_cache.put(model_path, model, model_info)
-        
+
         return (model,)
 
 
@@ -2530,20 +2531,20 @@ class HunyuanInstructLoader:
 class HunyuanInstructGenerate:
     """
     Text-to-Image generation with Instruct model.
-    
+
     Features built-in prompt enhancement via bot_task modes:
     - image: Direct generation (no enhancement)
     - recaption: Enhance prompt then generate
     - think_recaption: Think (CoT) → enhance → generate (best quality)
-    
+
     Returns the generated image and optional CoT reasoning text.
     """
-    
+
     CATEGORY = "Hunyuan/Instruct"
     FUNCTION = "generate"
     RETURN_TYPES = ("IMAGE", "STRING", "STRING")
     RETURN_NAMES = ("image", "cot_reasoning", "status")
-    
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -2665,7 +2666,7 @@ class HunyuanInstructGenerate:
                 }),
             }
         }
-    
+
     def generate(
         self,
         model,
@@ -2683,31 +2684,31 @@ class HunyuanInstructGenerate:
         vae_offload: str = "auto",
     ) -> Tuple[torch.Tensor, str, str]:
         """Generate image from text prompt."""
-        
+
         # Parse resolution
         res_mode, height, width = parse_resolution(resolution)
         if res_mode == "auto":
             image_size = "auto"
         else:
             image_size = f"{height}x{width}"  # HxW format for HunyuanImage3 API
-        
+
         # Get model info
         model_info = getattr(model, "_hunyuan_info", {"default_steps": 40})
-        
+
         # Determine steps
         if steps == -1:
             steps = model_info.get("default_steps", 40)
-        
+
         # Determine guidance scale - use model's recommended value when auto
         if guidance_scale < 0:
             guidance_scale = getattr(
                 model.generation_config, "diff_guidance_scale", 2.5
             )
-        
+
         # Handle seed
         if seed == -1:
             seed = torch.randint(0, 2147483647, (1,)).item()
-        
+
         # Handle system prompt selection.
         # The upstream instruct model's generate_image calls get_system_prompt()
         # and then does system_prompt.strip() WITHOUT a None guard.
@@ -2716,7 +2717,7 @@ class HunyuanInstructGenerate:
         # This returns "" which survives .strip() and is falsy → effectively no prompt.
         use_system_prompt_value = None   # What we pass as use_system_prompt kwarg
         custom_system_prompt = None      # What we pass as system_prompt kwarg (only for "custom" mode)
-        
+
         if system_prompt == "dynamic":
             resolved = DYNAMIC_PROMPT_MAP.get(bot_task, "en_unified")
             if resolved == "None":
@@ -2735,15 +2736,15 @@ class HunyuanInstructGenerate:
         else:
             use_system_prompt_value = system_prompt
             logger.info(f"  System prompt: '{use_system_prompt_value}'")
-        
+
         logger.info(f"Generating image:")
         logger.info(f"  Prompt: {prompt[:100]}...")
         logger.info(f"  Bot task: {bot_task}")
         logger.info(f"  Resolution: {image_size}")
         logger.info(f"  Steps: {steps}, Seed: {seed}")
-        
+
         start_time = time.time()
-        
+
         # Aggressive VRAM cleanup before generation - clears stale KV cache
         # from previous runs which can hold 1-4GB of VRAM
         _aggressive_vram_cleanup(model, context="T2I generation")
@@ -2752,7 +2753,7 @@ class HunyuanInstructGenerate:
         # by patch_pipeline_pre_vae_cleanup at decode time).
         model._vae_tiling_mode = vae_tiling
         model._vae_offload_mode = vae_offload
-        
+
         try:
             # Call model's generate_image method
             # This matches the official run_image_gen.py calling convention exactly.
@@ -2764,14 +2765,14 @@ class HunyuanInstructGenerate:
             # (can take several minutes and uses significant KV cache memory).
             logger.info(f"Starting generation with bot_task='{bot_task}' "
                         f"(this may take several minutes for recaption modes)...")
-            
+
             # Set generation_config attributes directly — the upstream pipeline
             # reads diff_infer_steps and diff_guidance_scale from generation_config,
             # NOT from kwargs passed to generate_image().
             model.generation_config.diff_infer_steps = steps
             model.generation_config.diff_guidance_scale = guidance_scale
             model.generation_config.flow_shift = flow_shift
-            
+
             # NOTE: Do NOT wrap in torch.inference_mode() — the upstream already
             # uses @torch.no_grad(), and inference_mode() conflicts with
             # accelerate's device dispatch hooks when device_map='auto' is used,
@@ -2787,7 +2788,7 @@ class HunyuanInstructGenerate:
                 max_new_tokens=max_new_tokens,
                 verbose=verbose,
             )
-            
+
             # Handle return value - Instruct always returns (cot_text, samples_list)
             if isinstance(result, tuple) and len(result) == 2:
                 cot_text, samples = result
@@ -2795,21 +2796,21 @@ class HunyuanInstructGenerate:
                 # Fallback for unexpected return format
                 cot_text = ""
                 samples = [result] if isinstance(result, Image.Image) else result
-            
+
             # Convert PIL to tensor
             if samples and len(samples) > 0:
                 pil_image = samples[0]
                 image_tensor = pil_to_tensor(pil_image)
             else:
                 raise RuntimeError("No image generated")
-            
+
             elapsed = time.time() - start_time
             status = f"Generated in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | Mode: {bot_task}"
-            
+
             logger.info(f"Generation complete: {elapsed:.1f}s")
             if cot_text:
                 logger.info(f"CoT reasoning: {cot_text[:200]}...")
-            
+
             # CRITICAL: Clear KV cache and intermediate state after generation.
             # Without this, the KV cache from the text generation phase persists
             # in GPU memory, causing OOM or stale-state errors on subsequent runs
@@ -2820,9 +2821,9 @@ class HunyuanInstructGenerate:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            
+
             return (image_tensor, cot_text or "", status)
-            
+
         except torch.cuda.OutOfMemoryError as e:
             logger.error(f"CUDA Out of Memory during generation: {e}")
             # Try to recover - wrap empty_cache in try/except because
@@ -2833,7 +2834,7 @@ class HunyuanInstructGenerate:
                     torch.cuda.empty_cache()
             except Exception:
                 logger.warning("Could not clear CUDA cache after OOM")
-            
+
             error_msg = (
                 f"Out of GPU memory during '{bot_task}' generation. "
                 f"The MoE dispatch_mask grows O(N²) with token count. "
@@ -2859,12 +2860,12 @@ class HunyuanInstructGenerate:
             )
             empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty_image, "", f"Error: {error_msg}")
-            
+
         except Exception as e:
             logger.error(f"Generation failed: {e}")
             import traceback
             traceback.print_exc()
-            
+
             # Try to recover GPU memory
             gc.collect()
             try:
@@ -2872,7 +2873,7 @@ class HunyuanInstructGenerate:
                     torch.cuda.empty_cache()
             except Exception:
                 logger.warning("Could not clear CUDA cache after error")
-            
+
             # Return empty image on failure
             empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty_image, "", f"Error: {str(e)}")
@@ -2885,7 +2886,7 @@ class HunyuanInstructGenerate:
 class HunyuanInstructImageEdit:
     """
     Image-to-Image editing with Instruct model.
-    
+
     Takes an input image and an instruction to modify it.
     Supports operations like:
     - Adding/removing elements
@@ -2893,12 +2894,12 @@ class HunyuanInstructImageEdit:
     - Background replacement
     - Object modifications
     """
-    
+
     CATEGORY = "Hunyuan/Instruct"
     FUNCTION = "edit"
     RETURN_TYPES = ("IMAGE", "STRING", "STRING")
     RETURN_NAMES = ("image", "cot_reasoning", "status")
-    
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -2948,7 +2949,7 @@ class HunyuanInstructImageEdit:
                     "tooltip": "Match output size to input image size (ignored unless resolution=auto)"
                 }),
                 "resolution": (RESOLUTION_LIST, {
-                    "default": "auto",
+                    "default": "Auto (model predicts)",
                     "tooltip": (
                         "Output resolution. 'auto' lets the model pick (or matches input if "
                         "align_output_size=True). Otherwise overrides with a fixed preset."
@@ -3001,7 +3002,7 @@ class HunyuanInstructImageEdit:
                 }),
             }
         }
-    
+
     def edit(
         self,
         model,
@@ -3011,7 +3012,7 @@ class HunyuanInstructImageEdit:
         seed: int = -1,
         system_prompt: str = "dynamic",
         align_output_size: bool = True,
-        resolution: str = "auto",
+        resolution: str = "Auto (model predicts)",
         steps: int = -1,
         guidance_scale: float = -1,
         flow_shift: float = 2.8,
@@ -3019,35 +3020,35 @@ class HunyuanInstructImageEdit:
         verbose: int = 0,
     ) -> Tuple[torch.Tensor, str, str]:
         """Edit image based on instruction."""
-        
+
         # Convert input image to temp file
         temp_path = tensor_to_temp_path(image)
         temp_files = [temp_path]
-        
+
         try:
             # Get model info
             model_info = getattr(model, "_hunyuan_info", {"default_steps": 40})
-            
+
             # Determine steps
             if steps == -1:
                 steps = model_info.get("default_steps", 40)
-            
+
             # Determine guidance scale - use model's recommended value when auto
             if guidance_scale < 0:
                 guidance_scale = getattr(
                     model.generation_config, "diff_guidance_scale", 2.5
                 )
-            
+
             # Handle seed
             if seed == -1:
                 seed = torch.randint(0, 2147483647, (1,)).item()
-            
+
             # Handle system prompt selection (same logic as generate node).
             # The upstream instruct model does system_prompt.strip() without a None guard,
             # so we use sys_type="custom" + empty string instead of "None" to avoid crash.
             use_system_prompt_value = None
             custom_system_prompt = None
-            
+
             if system_prompt == "dynamic":
                 resolved = DYNAMIC_PROMPT_MAP.get(bot_task, "en_unified")
                 if resolved == "None":
@@ -3064,26 +3065,26 @@ class HunyuanInstructImageEdit:
             else:
                 use_system_prompt_value = system_prompt
                 logger.info(f"  System prompt: '{use_system_prompt_value}'")
-            
+
             logger.info(f"Editing image:")
             logger.info(f"  Instruction: {instruction[:100]}...")
             logger.info(f"  Bot task: {bot_task}")
             logger.info(f"  Steps: {steps}, Seed: {seed}")
-            
+
             start_time = time.time()
-            
+
             # Aggressive VRAM cleanup before image edit - clears stale KV cache
             _aggressive_vram_cleanup(model, context="image edit")
-            
+
             logger.info(f"Starting image edit with bot_task='{bot_task}' "
                         f"(this may take several minutes for recaption modes)...")
-            
+
             # Set generation_config attributes directly — upstream reads from
             # generation_config, not from kwargs.
             model.generation_config.diff_infer_steps = steps
             model.generation_config.diff_guidance_scale = guidance_scale
             model.generation_config.flow_shift = flow_shift
-            
+
             # Call model's generate_image with input image
             # NOTE: No torch.inference_mode() — conflicts with accelerate hooks
             res_mode, height, width = parse_resolution(resolution)
@@ -3104,26 +3105,26 @@ class HunyuanInstructImageEdit:
                 max_new_tokens=max_new_tokens,
                 verbose=verbose,
             )
-            
+
             # Handle return value
             if isinstance(result, tuple) and len(result) == 2:
                 cot_text, samples = result
             else:
                 cot_text = ""
                 samples = [result] if isinstance(result, Image.Image) else result
-            
+
             # Convert PIL to tensor
             if samples and len(samples) > 0:
                 pil_image = samples[0]
                 image_tensor = pil_to_tensor(pil_image)
             else:
                 raise RuntimeError("No image generated")
-            
+
             elapsed = time.time() - start_time
             status = f"Edited in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | Mode: {bot_task}"
-            
+
             logger.info(f"Edit complete: {elapsed:.1f}s")
-            
+
             # CRITICAL: Clear KV cache after generation to prevent OOM/stale state on next run
             if SHARED_UTILS_AVAILABLE and clear_generation_cache:
                 clear_generation_cache(model)
@@ -3131,9 +3132,9 @@ class HunyuanInstructImageEdit:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            
+
             return (image_tensor, cot_text or "", status)
-            
+
         except torch.cuda.OutOfMemoryError as e:
             logger.error(f"CUDA Out of Memory during image edit: {e}")
             gc.collect()
@@ -3142,7 +3143,7 @@ class HunyuanInstructImageEdit:
                     torch.cuda.empty_cache()
             except Exception:
                 logger.warning("Could not clear CUDA cache after OOM")
-            
+
             error_msg = (
                 f"Out of GPU memory during '{bot_task}' image edit. "
                 f"Image editing concatenates image tokens + text tokens, making the "
@@ -3164,22 +3165,22 @@ class HunyuanInstructImageEdit:
             )
             empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty_image, "", f"Error: {error_msg}")
-            
+
         except Exception as e:
             logger.error(f"Image edit failed: {e}")
             import traceback
             traceback.print_exc()
-            
+
             gc.collect()
             try:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             except Exception:
                 logger.warning("Could not clear CUDA cache after error")
-            
+
             empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty_image, "", f"Error: {str(e)}")
-            
+
         finally:
             # Clean up temp files
             cleanup_temp_files(temp_files)
@@ -3192,7 +3193,7 @@ class HunyuanInstructImageEdit:
 class HunyuanInstructMultiFusion:
     """
     Multi-image fusion with Instruct model.
-    
+
     Combines elements from 2-5 reference images based on instruction.
     The model officially supports up to 3 images; 4-5 are experimental
     and require more VRAM.
@@ -3201,12 +3202,12 @@ class HunyuanInstructMultiFusion:
     - "Combine the style of image 1 with the subject from image 2"
     - "Place the object from image 1 into the scene from image 2"
     """
-    
+
     CATEGORY = "Hunyuan/Instruct"
     FUNCTION = "fuse"
     RETURN_TYPES = ("IMAGE", "STRING", "STRING")
     RETURN_NAMES = ("image", "cot_reasoning", "status")
-    
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -3311,7 +3312,7 @@ class HunyuanInstructMultiFusion:
                 }),
             }
         }
-    
+
     def fuse(
         self,
         model,
@@ -3332,47 +3333,47 @@ class HunyuanInstructMultiFusion:
         verbose: int = 0,
     ) -> Tuple[torch.Tensor, str, str]:
         """Fuse multiple images based on instruction."""
-        
+
         # Convert input images to temp files
         temp_files = []
         image_paths = []
-        
+
         # Image 1 is required
         path1 = tensor_to_temp_path(image_1)
         temp_files.append(path1)
         image_paths.append(path1)
-        
+
         # Images 2-5 are optional
         for img in [image_2, image_3, image_4, image_5]:
             if img is not None:
                 path = tensor_to_temp_path(img)
                 temp_files.append(path)
                 image_paths.append(path)
-        
+
         try:
             # Get model info
             model_info = getattr(model, "_hunyuan_info", {"default_steps": 40})
-            
+
             # Determine steps
             if steps == -1:
                 steps = model_info.get("default_steps", 40)
-            
+
             # Determine guidance scale - use model's recommended value when auto
             if guidance_scale < 0:
                 guidance_scale = getattr(
                     model.generation_config, "diff_guidance_scale", 2.5
                 )
-            
+
             # Handle seed
             if seed == -1:
                 seed = torch.randint(0, 2147483647, (1,)).item()
-            
+
             # Handle system prompt selection (same logic as generate node).
             # The upstream instruct model does system_prompt.strip() without a None guard,
             # so we use sys_type="custom" + empty string instead of "None" to avoid crash.
             use_system_prompt_value = None
             custom_system_prompt = None
-            
+
             if system_prompt == "dynamic":
                 resolved = DYNAMIC_PROMPT_MAP.get(bot_task, "en_unified")
                 if resolved == "None":
@@ -3389,35 +3390,35 @@ class HunyuanInstructMultiFusion:
             else:
                 use_system_prompt_value = system_prompt
                 logger.info(f"  System prompt: '{use_system_prompt_value}'")
-            
+
             # Parse resolution
             res_mode, height, width = parse_resolution(resolution)
             if res_mode == "auto":
                 image_size = "auto"
             else:
                 image_size = f"{height}x{width}"  # HxW format for HunyuanImage3 API
-            
+
             logger.info(f"Multi-image fusion:")
             logger.info(f"  Instruction: {instruction[:100]}...")
             logger.info(f"  Number of images: {len(image_paths)}")
             logger.info(f"  Bot task: {bot_task}")
             logger.info(f"  Resolution: {image_size}")
             logger.info(f"  Steps: {steps}, Seed: {seed}")
-            
+
             start_time = time.time()
-            
+
             # Aggressive VRAM cleanup before fusion - clears stale KV cache
             _aggressive_vram_cleanup(model, context="multi-fusion")
-            
+
             logger.info(f"Starting multi-image fusion with bot_task='{bot_task}' "
                         f"(this may take several minutes for recaption modes)...")
-            
+
             # Set generation_config attributes directly — upstream reads from
             # generation_config, not from kwargs.
             model.generation_config.diff_infer_steps = steps
             model.generation_config.diff_guidance_scale = guidance_scale
             model.generation_config.flow_shift = flow_shift
-            
+
             # Call model's generate_image with list of images
             # NOTE: No torch.inference_mode() — conflicts with accelerate hooks
             result = model.generate_image(
@@ -3431,26 +3432,26 @@ class HunyuanInstructMultiFusion:
                 max_new_tokens=max_new_tokens,
                 verbose=verbose,
             )
-            
+
             # Handle return value
             if isinstance(result, tuple) and len(result) == 2:
                 cot_text, samples = result
             else:
                 cot_text = ""
                 samples = [result] if isinstance(result, Image.Image) else result
-            
+
             # Convert PIL to tensor
             if samples and len(samples) > 0:
                 pil_image = samples[0]
                 image_tensor = pil_to_tensor(pil_image)
             else:
                 raise RuntimeError("No image generated")
-            
+
             elapsed = time.time() - start_time
             status = f"Fused {len(image_paths)} images in {elapsed:.1f}s | Seed: {seed} | Mode: {bot_task}"
-            
+
             logger.info(f"Fusion complete: {elapsed:.1f}s")
-            
+
             # CRITICAL: Clear KV cache after generation to prevent OOM/stale state on next run
             if SHARED_UTILS_AVAILABLE and clear_generation_cache:
                 clear_generation_cache(model)
@@ -3458,9 +3459,9 @@ class HunyuanInstructMultiFusion:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            
+
             return (image_tensor, cot_text or "", status)
-            
+
         except torch.cuda.OutOfMemoryError as e:
             logger.error(f"CUDA Out of Memory during multi-image fusion: {e}")
             gc.collect()
@@ -3469,7 +3470,7 @@ class HunyuanInstructMultiFusion:
                     torch.cuda.empty_cache()
             except Exception:
                 logger.warning("Could not clear CUDA cache after OOM")
-            
+
             error_msg = (
                 f"Out of GPU memory during '{bot_task}' multi-image fusion. "
                 f"Multiple images increase token count significantly, causing the "
@@ -3490,25 +3491,508 @@ class HunyuanInstructMultiFusion:
             )
             empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty_image, "", f"Error: {error_msg}")
-            
+
         except Exception as e:
             logger.error(f"Multi-image fusion failed: {e}")
             import traceback
             traceback.print_exc()
-            
+
             gc.collect()
             try:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             except Exception:
                 logger.warning("Could not clear CUDA cache after error")
-            
+
             empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
             return (empty_image, "", f"Error: {str(e)}")
-            
+
         finally:
             # Clean up temp files
             cleanup_temp_files(temp_files)
+
+
+# =============================================================================
+# Node: HunyuanInstructTiledRefine
+# =============================================================================
+
+TILED_SCALE_MULTIPLIERS = [
+    "×1.5",
+    "×2",
+    "×3",
+    "×4",
+    "×5",
+    "×6",
+    "×7",
+    "×8",
+]
+
+
+class HunyuanInstructTiledRefine:
+    """High-resolution detail refinement using an automatic multiplier grid.
+
+    The incoming image defines both the aspect ratio and the native tile
+    resolution. The selected multiplier determines the final canvas:
+
+        output_width  = input_width  × multiplier
+        output_height = input_height × multiplier
+
+    Integer multipliers use the same number of tile cells on each axis.
+    The ×1.5 option uses a 2×2 grid. Each cell receives proportional context
+    from its neighbours, is resized to the incoming image's native model
+    bucket, refined through Hunyuan Image Edit, then blended back with cosine
+    feathering.
+
+    This is not native single-pass high-resolution diffusion. It is a
+    sequence of native-resolution image-edit passes over an enlarged canvas.
+    """
+
+    CATEGORY = "Hunyuan/Instruct"
+    FUNCTION = "refine"
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "status")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("HUNYUAN_INSTRUCT_MODEL",),
+                "image": ("IMAGE",),
+                "instruction": ("STRING", {
+                    "multiline": True,
+                    "default": (
+                        "Preserve the image exactly and add only subtle local texture and "
+                        "fine detail. Do not change composition, geometry, object "
+                        "count, colors, lighting, text, or identities."
+                    ),
+                    "tooltip": (
+                        "Applied independently to every tile. Strong creative "
+                        "instructions can cause mismatched seams or repeated objects."
+                    ),
+                }),
+                "scale_multiplier": (TILED_SCALE_MULTIPLIERS, {
+                    "default": "×4",
+                    "tooltip": (
+                        "Final width and height are multiplied by this value while "
+                        "preserving the incoming aspect ratio. Examples: "
+                        "1024x1024 ×4 = 4096x4096; "
+                        "2048x512 ×4 = 8192x2048."
+                    ),
+                }),
+                "tile_steps": ("INT", {
+                    "default": 4,
+                    "min": 1,
+                    "max": 20,
+                    "tooltip": (
+                        "Diffusion steps per tile. Runtime scales with tile_steps "
+                        "multiplied by the automatically generated tile count."
+                    ),
+                }),
+                "seed": ("INT", {
+                    "default": -1,
+                    "min": -1,
+                    "max": 2147483647,
+                    "tooltip": "-1 chooses a random base seed; every tile gets a derived seed.",
+                }),
+                "guidance_scale": ("FLOAT", {
+                    "default": -1,
+                    "min": -1,
+                    "max": 20.0,
+                    "step": 0.5,
+                    "tooltip": "-1 uses the model recommendation.",
+                }),
+                "flow_shift": ("FLOAT", {
+                    "default": 2.8,
+                    "min": 0.0,
+                    "max": 10.0,
+                    "step": 0.05,
+                }),
+                "feather": ("INT", {
+                    "default": 128,
+                    "min": 16,
+                    "max": 512,
+                    "tooltip": (
+                        "Context and blend width on the longer tile side. "
+                        "The shorter side is scaled proportionally, preserving "
+                        "non-square tile aspect ratios."
+                    ),
+                }),
+                "refine_strength": ("FLOAT", {
+                    "default": 0.25,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": (
+                        "Blend between the enlarged base crop and generated crop. "
+                        "Lower values preserve identity and reduce seams."
+                    ),
+                }),
+                "max_tiles": ("INT", {
+                    "default": 0,
+                    "min": 0,
+                    "max": 64,
+                    "tooltip": (
+                        "0 processes every tile. Use 1 for a quick smoke test. "
+                        "×4 creates 4x4 = 16 tiles; ×8 creates 8x8 = 64 tiles."
+                    ),
+                }),
+            }
+        }
+
+    @staticmethod
+    def _parse_multiplier(value: str) -> float:
+        cleaned = str(value).strip().replace("×", "").replace("x", "")
+        try:
+            multiplier = float(cleaned)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid scale_multiplier '{value}'."
+            ) from exc
+
+        if multiplier < 1.0:
+            raise ValueError("scale_multiplier must be at least 1.0")
+        return multiplier
+
+    @staticmethod
+    def _partition_axis(total: int, count: int) -> List[Tuple[int, int]]:
+        boundaries = [
+            int(round(i * total / count))
+            for i in range(count + 1)
+        ]
+        boundaries[0] = 0
+        boundaries[-1] = total
+        return [
+            (boundaries[i], boundaries[i + 1])
+            for i in range(count)
+        ]
+
+    @staticmethod
+    def _native_resolution_label(
+        width: int,
+        height: int,
+    ) -> Tuple[str, int, int]:
+        """Return the exact or nearest supported native model bucket."""
+        exact = []
+        candidates = []
+
+        target_ratio = max(width, 1) / max(height, 1)
+        target_area = max(width * height, 1)
+
+        for label, value in INSTRUCT_RESOLUTION_PRESETS.items():
+            if value == "auto":
+                continue
+
+            candidate_h, candidate_w = value
+            if candidate_w == width and candidate_h == height:
+                exact.append((label, candidate_w, candidate_h))
+                continue
+
+            candidate_ratio = candidate_w / candidate_h
+            candidate_area = candidate_w * candidate_h
+            score = (
+                abs(math.log(candidate_ratio / target_ratio)) * 4.0
+                + abs(math.log(candidate_area / target_area))
+            )
+            candidates.append(
+                (score, label, candidate_w, candidate_h)
+            )
+
+        if exact:
+            return exact[0]
+
+        if not candidates:
+            return (
+                "1024x1024 (1:1 Square)",
+                1024,
+                1024,
+            )
+
+        _, label, candidate_w, candidate_h = min(
+            candidates,
+            key=lambda item: item[0],
+        )
+        logger.warning(
+            "Tiled refine input %dx%d is not an exact native bucket; "
+            "using nearest tile bucket %s.",
+            width,
+            height,
+            label,
+        )
+        return label, candidate_w, candidate_h
+
+    @staticmethod
+    def _blend_mask_rect(
+        width: int,
+        height: int,
+        left_feather: int,
+        right_feather: int,
+        top_feather: int,
+        bottom_feather: int,
+    ) -> np.ndarray:
+        wx = np.ones(width, dtype=np.float32)
+        wy = np.ones(height, dtype=np.float32)
+
+        def ramp(length: int) -> np.ndarray:
+            if length <= 0:
+                return np.ones(0, dtype=np.float32)
+            return 0.5 - 0.5 * np.cos(
+                np.linspace(0.0, np.pi, length, dtype=np.float32)
+            )
+
+        left_feather = max(0, min(int(left_feather), width // 2))
+        right_feather = max(0, min(int(right_feather), width // 2))
+        top_feather = max(0, min(int(top_feather), height // 2))
+        bottom_feather = max(0, min(int(bottom_feather), height // 2))
+
+        if left_feather:
+            wx[:left_feather] = ramp(left_feather)
+        if right_feather:
+            wx[-right_feather:] = np.minimum(
+                wx[-right_feather:],
+                ramp(right_feather)[::-1],
+            )
+        if top_feather:
+            wy[:top_feather] = ramp(top_feather)
+        if bottom_feather:
+            wy[-bottom_feather:] = np.minimum(
+                wy[-bottom_feather:],
+                ramp(bottom_feather)[::-1],
+            )
+
+        return np.maximum(wy[:, None] * wx[None, :], 1e-4)
+
+    def refine(
+        self,
+        model,
+        image: torch.Tensor,
+        instruction: str,
+        scale_multiplier: str = "×4",
+        tile_steps: int = 4,
+        seed: int = -1,
+        guidance_scale: float = -1,
+        flow_shift: float = 2.8,
+        feather: int = 128,
+        refine_strength: float = 0.25,
+        max_tiles: int = 0,
+    ) -> Tuple[torch.Tensor, str]:
+        multiplier = self._parse_multiplier(scale_multiplier)
+
+        if seed == -1:
+            seed = torch.randint(0, 2147483647, (1,)).item()
+
+        refine_strength = float(min(max(refine_strength, 0.0), 1.0))
+        base_pil = tensor_to_pil(image).convert("RGB")
+        base_width, base_height = base_pil.size
+
+        target_width = max(
+            base_width,
+            int(round(base_width * multiplier)),
+        )
+        target_height = max(
+            base_height,
+            int(round(base_height * multiplier)),
+        )
+
+        # The requested multiplier is the automatic grid size. The fractional
+        # ×1.5 option rounds up to a 2×2 grid.
+        grid_count = max(1, min(8, int(math.ceil(multiplier))))
+
+        native_label, native_width, native_height = (
+            self._native_resolution_label(base_width, base_height)
+        )
+
+        base_pil = base_pil.resize(
+            (target_width, target_height),
+            Image.Resampling.LANCZOS,
+        )
+        base_np = np.asarray(base_pil, dtype=np.float32) / 255.0
+
+        x_cells = self._partition_axis(target_width, grid_count)
+        y_cells = self._partition_axis(target_height, grid_count)
+        tile_plan = [
+            (x0, x1, y0, y1)
+            for y0, y1 in y_cells
+            for x0, x1 in x_cells
+        ]
+
+        planned_count = len(tile_plan)
+        if max_tiles > 0:
+            tile_plan = tile_plan[: min(max_tiles, planned_count)]
+
+        logger.warning("=" * 72)
+        logger.warning("TILED HIGH-RES REFINEMENT")
+        logger.warning(
+            "  Input: %dx%d; multiplier: %s; output: %dx%d",
+            base_width,
+            base_height,
+            scale_multiplier,
+            target_width,
+            target_height,
+        )
+        logger.warning(
+            "  Automatic grid: %dx%d (%d total tiles); "
+            "native tile bucket: %s",
+            grid_count,
+            grid_count,
+            planned_count,
+            native_label,
+        )
+        logger.warning(
+            "  This run will process %d tile(s), %d diffusion step(s) each.",
+            len(tile_plan),
+            tile_steps,
+        )
+        if max_tiles == 0:
+            logger.warning(
+                "  Full-grid mode can take several hours with BF16 SSD offload."
+            )
+        logger.warning("=" * 72)
+
+        accum = np.zeros_like(base_np, dtype=np.float32)
+        weights = np.zeros(
+            (target_height, target_width, 1),
+            dtype=np.float32,
+        )
+
+        editor = HunyuanInstructImageEdit()
+        progress = ProgressBar(len(tile_plan)) if ProgressBar is not None else None
+        start_time = time.time()
+
+        for tile_index, (x0, x1, y0, y1) in enumerate(tile_plan):
+            cell_width = x1 - x0
+            cell_height = y1 - y0
+            longest = max(cell_width, cell_height, 1)
+
+            # Proportional context preserves the incoming aspect ratio.
+            context_x = max(
+                1,
+                int(round(int(feather) * cell_width / longest)),
+            )
+            context_y = max(
+                1,
+                int(round(int(feather) * cell_height / longest)),
+            )
+
+            left = max(0, x0 - (context_x if x0 > 0 else 0))
+            right = min(
+                target_width,
+                x1 + (context_x if x1 < target_width else 0),
+            )
+            top = max(0, y0 - (context_y if y0 > 0 else 0))
+            bottom = min(
+                target_height,
+                y1 + (context_y if y1 < target_height else 0),
+            )
+
+            crop_width = right - left
+            crop_height = bottom - top
+
+            logger.info(
+                "Tiled refine %d/%d: cell=(%d,%d)-(%d,%d), "
+                "context crop=%dx%d, native bucket=%s",
+                tile_index + 1,
+                len(tile_plan),
+                x0,
+                y0,
+                x1,
+                y1,
+                crop_width,
+                crop_height,
+                native_label,
+            )
+
+            base_crop_np = base_np[top:bottom, left:right]
+            base_crop = Image.fromarray(
+                np.clip(base_crop_np * 255.0, 0, 255).astype(np.uint8),
+                mode="RGB",
+            )
+            model_input = base_crop.resize(
+                (native_width, native_height),
+                Image.Resampling.LANCZOS,
+            )
+            tile_tensor = pil_to_tensor(model_input)
+
+            tile_seed = (int(seed) + tile_index * 1009) % 2147483647
+            refined_tensor, _, tile_status = editor.edit(
+                model=model,
+                image=tile_tensor,
+                instruction=instruction,
+                bot_task="image",
+                seed=tile_seed,
+                system_prompt="dynamic",
+                align_output_size=False,
+                resolution=native_label,
+                steps=int(tile_steps),
+                guidance_scale=float(guidance_scale),
+                flow_shift=float(flow_shift),
+                max_new_tokens=256,
+                verbose=0,
+            )
+
+            if str(tile_status).startswith("Error:"):
+                raise RuntimeError(
+                    f"Tile {tile_index + 1} failed: {tile_status}"
+                )
+
+            refined_pil = tensor_to_pil(refined_tensor).convert("RGB")
+            if refined_pil.size != (native_width, native_height):
+                logger.warning(
+                    "  Tile returned %s; resizing to native bucket %dx%d.",
+                    refined_pil.size,
+                    native_width,
+                    native_height,
+                )
+                refined_pil = refined_pil.resize(
+                    (native_width, native_height),
+                    Image.Resampling.LANCZOS,
+                )
+
+            refined_pil = refined_pil.resize(
+                (crop_width, crop_height),
+                Image.Resampling.LANCZOS,
+            )
+            refined_np = np.asarray(refined_pil, dtype=np.float32) / 255.0
+            mixed_np = (
+                base_crop_np * (1.0 - refine_strength)
+                + refined_np * refine_strength
+            )
+
+            mask = self._blend_mask_rect(
+                width=crop_width,
+                height=crop_height,
+                left_feather=x0 - left,
+                right_feather=right - x1,
+                top_feather=y0 - top,
+                bottom_feather=bottom - y1,
+            )[..., None]
+
+            accum[top:bottom, left:right] += mixed_np * mask
+            weights[top:bottom, left:right] += mask
+
+            if progress is not None:
+                progress.update(1)
+
+        covered = weights[..., 0] > 0
+        result_np = base_np.copy()
+        if np.any(covered):
+            normalized = accum / np.maximum(weights, 1e-6)
+            result_np[covered] = normalized[covered]
+
+        result_pil = Image.fromarray(
+            np.clip(result_np * 255.0, 0, 255).astype(np.uint8),
+            mode="RGB",
+        )
+        result_tensor = pil_to_tensor(result_pil)
+
+        elapsed = time.time() - start_time
+        status = (
+            f"Tiled refinement complete: {len(tile_plan)}/{planned_count} tiles, "
+            f"{base_width}x{base_height} {scale_multiplier} -> "
+            f"{target_width}x{target_height}, grid {grid_count}x{grid_count}, "
+            f"{elapsed / 60.0:.1f} min, base seed {seed}."
+        )
+        logger.info(status)
+        return (result_tensor, status)
 
 
 # =============================================================================
@@ -3518,16 +4002,16 @@ class HunyuanInstructMultiFusion:
 class HunyuanInstructUnload:
     """
     Unload Instruct model from memory.
-    
+
     Use this to free up VRAM when done with the Instruct model.
     """
-    
+
     CATEGORY = "Hunyuan/Instruct"
     FUNCTION = "unload"
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("status",)
     OUTPUT_NODE = True
-    
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -3543,19 +4027,19 @@ class HunyuanInstructUnload:
                 "trigger": ("*", {"default": None}),
             }
         }
-    
+
     def unload(self, enabled: bool = True, trigger=None) -> Tuple[str]:
         """Unload the cached model and hunt orphaned RAM tensors."""
         if not enabled:
             logger.info("Instruct unload skipped (disabled)")
             return ("Unload skipped (disabled)",)
-        
+
         import psutil
         ram_before = psutil.Process().memory_info().rss / 1024**3
-        
+
         # Step 1: Clear our instruct cache (9-step circular ref cleanup)
         _instruct_cache.clear()
-        
+
         # Step 2: Also clear base model cache if loaded
         if SHARED_UTILS_AVAILABLE:
             try:
@@ -3571,44 +4055,44 @@ class HunyuanInstructUnload:
                         HunyuanModelCache.clear()
                 except ImportError:
                     pass
-        
+
         # Step 3: Extra gc rounds to catch remaining cycles
         gc.collect()
         gc.collect()
         gc.collect()
-        
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
-        
+
         # Step 4: Final gc + VRAM flush (orphan hunt removed — it was gutting
         # ALL nn.Module instances in the process including downstream models
         # like Marigold/segmentation, causing "weight should have at least
         # three dimensions" errors)
         gc.collect()
         gc.collect()
-        
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
-        
+
         # Force Windows to return freed memory to OS
         try:
             from .hunyuan_shared import force_windows_memory_release
         except ImportError:
             from hunyuan_shared import force_windows_memory_release
         force_windows_memory_release()
-        
+
         if torch.cuda.is_available():
             # Report VRAM status
             free_bytes, total_bytes = torch.cuda.mem_get_info(0)
             free_gb = free_bytes / 1024**3
             total_gb = total_bytes / 1024**3
-            
+
             # Report RAM status
             ram_after = psutil.Process().memory_info().rss / 1024**3
             ram_freed = ram_before - ram_after
-            
+
             status = (f"Model unloaded. "
                      f"VRAM: {free_gb:.1f}GB free / {total_gb:.1f}GB total. "
                      f"RAM: {ram_after:.1f}GB (freed {ram_freed:.1f}GB)")
@@ -3616,7 +4100,7 @@ class HunyuanInstructUnload:
             ram_after = psutil.Process().memory_info().rss / 1024**3
             ram_freed = ram_before - ram_after
             status = f"Model unloaded (no CUDA). RAM: {ram_after:.1f}GB (freed {ram_freed:.1f}GB)"
-        
+
         logger.info(status)
         return (status,)
 
@@ -3630,6 +4114,7 @@ NODE_CLASS_MAPPINGS = {
     "HunyuanInstructGenerate": HunyuanInstructGenerate,
     "HunyuanInstructImageEdit": HunyuanInstructImageEdit,
     "HunyuanInstructMultiFusion": HunyuanInstructMultiFusion,
+    "HunyuanInstructTiledRefine": HunyuanInstructTiledRefine,
     "HunyuanInstructUnload": HunyuanInstructUnload,
 }
 
@@ -3638,6 +4123,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "HunyuanInstructGenerate": "Hunyuan Instruct Generate",
     "HunyuanInstructImageEdit": "Hunyuan Instruct Image Edit",
     "HunyuanInstructMultiFusion": "Hunyuan Instruct Multi-Image Fusion",
+    "HunyuanInstructTiledRefine": "Hunyuan Instruct Tiled Refine",
     "HunyuanInstructUnload": "Hunyuan Instruct Unload",
 }
-
