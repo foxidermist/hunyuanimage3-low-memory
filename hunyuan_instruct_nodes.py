@@ -19,6 +19,7 @@ generation logic while adding portable disk-offload configuration and
 compatibility fixes for offloaded HunyuanImage/SigLIP2 modules.
 """
 
+import functools
 import gc
 import logging
 import math
@@ -1053,6 +1054,396 @@ def pil_to_tensor(pil_image: Image.Image) -> torch.Tensor:
 
     # Add batch dimension
     return img_tensor.unsqueeze(0)
+
+
+
+def _resize_live_preview(
+    image: Image.Image,
+    max_size: int,
+) -> Image.Image:
+    """Return an RGB preview whose longest side does not exceed max_size."""
+    preview = image.convert("RGB")
+    max_size = max(128, int(max_size))
+    if max(preview.size) > max_size:
+        scale = max_size / max(preview.size)
+        preview = preview.resize(
+            (
+                max(1, int(round(preview.width * scale))),
+                max(1, int(round(preview.height * scale))),
+            ),
+            Image.Resampling.BILINEAR,
+        )
+    return preview
+
+
+def _preview_payload(
+    image: Image.Image,
+    max_size: int,
+) -> Tuple[str, Image.Image, None]:
+    """Create the preview tuple expected by ComfyUI's progress hook."""
+    return ("JPEG", _resize_live_preview(image, max_size), None)
+
+
+def _decode_hunyuan_latents_preview(
+    pipeline,
+    latents: torch.Tensor,
+    max_size: int,
+) -> Image.Image:
+    """Decode one diffusion latent through the model VAE for live preview.
+
+    This follows the same latent scaling, temporal handling, VAE decode, and
+    post-processing sequence used by the official HunyuanImage3 pipeline.
+    The decode is intentionally isolated from the sampling tensor so preview
+    generation cannot modify the state used by the next diffusion step.
+    """
+    if pipeline is None or getattr(pipeline, "vae", None) is None:
+        raise RuntimeError("Hunyuan pipeline VAE is not available")
+
+    preview_latents = latents[:1].detach()
+    vae = pipeline.vae
+    vae_config = getattr(vae, "config", None)
+
+    scaling_factor = getattr(vae_config, "scaling_factor", None)
+    if scaling_factor is not None:
+        preview_latents = preview_latents / scaling_factor
+
+    shift_factor = getattr(vae_config, "shift_factor", None)
+    if shift_factor is not None:
+        preview_latents = preview_latents + shift_factor
+
+    temporal_vae = hasattr(vae, "ffactor_temporal")
+    if temporal_vae:
+        preview_latents = preview_latents.unsqueeze(2)
+
+    with torch.no_grad():
+        with torch.autocast(
+            device_type="cuda",
+            dtype=torch.float16,
+            enabled=bool(preview_latents.is_cuda),
+        ):
+            decoded = vae.decode(
+                preview_latents,
+                return_dict=False,
+            )[0]
+
+    if temporal_vae:
+        if decoded.shape[2] != 1:
+            raise RuntimeError(
+                "Unexpected temporal dimension while decoding live preview: "
+                f"{tuple(decoded.shape)}"
+            )
+        decoded = decoded.squeeze(2)
+
+    image_processor = getattr(pipeline, "image_processor", None)
+    if image_processor is None:
+        raise RuntimeError("Hunyuan pipeline image processor is not available")
+
+    images = image_processor.postprocess(
+        decoded,
+        output_type="pil",
+        do_denormalize=[True] * decoded.shape[0],
+    )
+    if not images:
+        raise RuntimeError("VAE returned no preview image")
+
+    return _resize_live_preview(images[0], max_size)
+
+
+class _HunyuanDiffusionPreview:
+    """Temporarily attach a useful live-preview hook to scheduler.step().
+
+    HunyuanImage3 uses a flow-matching scheduler. Decoding the scheduler's
+    current x_t / prev_sample directly is not a useful preview for most of the
+    trajectory because it still contains a large noise component. It can look
+    like static coloured confetti for many steps.
+
+    For the official Euler flow scheduler:
+
+        x_next = x_t + v_t * (sigma_next - sigma)
+
+    the model's clean-latent prediction at sigma=0 is:
+
+        x0_pred = x_t - sigma * v_t
+
+    This hook decodes x0_pred instead of the noisy x_t tensor. The original
+    scheduler method is restored immediately after Image Edit returns.
+    """
+
+    def __init__(
+        self,
+        model,
+        enabled: bool,
+        total_steps: int,
+        every_steps: int,
+        max_size: int,
+    ):
+        self.model = model
+        self.enabled = bool(enabled) and ProgressBar is not None
+        self.total_steps = max(1, int(total_steps))
+        self.every_steps = max(1, int(every_steps))
+        self.max_size = max(128, int(max_size))
+        self.progress = (
+            ProgressBar(self.total_steps)
+            if self.enabled
+            else None
+        )
+        self.pipeline = None
+        self.scheduler = None
+        self.original_step = None
+        self.step_number = 0
+        self.disabled_reason = ""
+
+    @staticmethod
+    def _prev_sample(step_output):
+        if hasattr(step_output, "prev_sample"):
+            return step_output.prev_sample
+        if isinstance(step_output, (tuple, list)) and step_output:
+            return step_output[0]
+        raise RuntimeError(
+            "Could not extract prev_sample from scheduler output"
+        )
+
+    @staticmethod
+    def _step_argument(
+        args,
+        kwargs,
+        position: int,
+        name: str,
+    ):
+        if name in kwargs:
+            return kwargs[name]
+        if len(args) > position:
+            return args[position]
+        raise RuntimeError(
+            f"Scheduler step argument '{name}' is unavailable"
+        )
+
+    @staticmethod
+    def _sigma_for_timestep(
+        scheduler,
+        timestep,
+        sample: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the sigma used by the current scheduler step."""
+        step_index = getattr(scheduler, "step_index", None)
+
+        if step_index is None:
+            index_for_timestep = getattr(
+                scheduler,
+                "index_for_timestep",
+                None,
+            )
+            if callable(index_for_timestep):
+                step_index = index_for_timestep(timestep)
+            else:
+                raise RuntimeError(
+                    "Scheduler does not expose step_index or "
+                    "index_for_timestep"
+                )
+
+        sigmas = getattr(scheduler, "sigmas", None)
+        if sigmas is None:
+            raise RuntimeError("Scheduler does not expose sigmas")
+
+        sigma = sigmas[int(step_index)]
+        if not torch.is_tensor(sigma):
+            sigma = torch.tensor(sigma)
+
+        return sigma.to(
+            device=sample.device,
+            dtype=torch.float32,
+        )
+
+    @classmethod
+    def _predict_clean_latents(
+        cls,
+        scheduler,
+        model_output: torch.Tensor,
+        timestep,
+        sample: torch.Tensor,
+    ) -> Tuple[torch.Tensor, float]:
+        """Estimate x0 from the flow velocity before the scheduler advances."""
+        solver = getattr(
+            getattr(scheduler, "config", None),
+            "solver",
+            "euler",
+        )
+        if solver != "euler":
+            raise RuntimeError(
+                "Denoised live preview currently supports the official "
+                f"Euler solver, got '{solver}'"
+            )
+
+        sigma = cls._sigma_for_timestep(
+            scheduler,
+            timestep,
+            sample,
+        )
+
+        # The scheduler itself upcasts these tensors to float32 before
+        # applying the Euler update. Mirror that arithmetic here.
+        sample_f32 = sample.detach().to(dtype=torch.float32)
+        velocity_f32 = model_output.detach().to(dtype=torch.float32)
+        x0_pred = sample_f32 - sigma * velocity_f32
+
+        return x0_pred, float(sigma.detach().cpu().item())
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+
+        try:
+            self.pipeline = self.model.pipeline
+            self.scheduler = self.pipeline.scheduler
+            self.original_step = self.scheduler.step
+        except Exception as exc:
+            self.enabled = False
+            self.disabled_reason = str(exc)
+            logger.warning(
+                "Diffusion live preview could not attach to the Hunyuan "
+                "pipeline: %s",
+                exc,
+            )
+            return self
+
+        original_step = self.original_step
+
+        @functools.wraps(original_step)
+        def step_with_preview(*args, **kwargs):
+            # Capture x_t, v_t and sigma before original_step increments the
+            # scheduler index. This is the information needed for x0_pred.
+            clean_latents = None
+            sigma_value = None
+            clean_prediction_error = None
+
+            try:
+                model_output = self._step_argument(
+                    args,
+                    kwargs,
+                    0,
+                    "model_output",
+                )
+                timestep = self._step_argument(
+                    args,
+                    kwargs,
+                    1,
+                    "timestep",
+                )
+                sample = self._step_argument(
+                    args,
+                    kwargs,
+                    2,
+                    "sample",
+                )
+                clean_latents, sigma_value = self._predict_clean_latents(
+                    self.scheduler,
+                    model_output,
+                    timestep,
+                    sample,
+                )
+            except Exception as exc:
+                clean_prediction_error = exc
+
+            step_output = original_step(*args, **kwargs)
+            self.step_number += 1
+            current = min(self.step_number, self.total_steps)
+
+            show_image = (
+                self.enabled
+                and (
+                    current == 1
+                    or current % self.every_steps == 0
+                    or current >= self.total_steps
+                )
+            )
+
+            if show_image:
+                try:
+                    if clean_latents is None:
+                        # Conservative fallback. This may remain noisy until
+                        # late steps but keeps sampling alive for unexpected
+                        # scheduler variants.
+                        if clean_prediction_error is not None:
+                            logger.warning(
+                                "Could not compute Hunyuan x0 preview at "
+                                "step %d; falling back to current latent: %s",
+                                current,
+                                clean_prediction_error,
+                            )
+                        preview_latents = self._prev_sample(step_output)
+                        preview_kind = "current latent fallback"
+                    else:
+                        preview_latents = clean_latents
+                        preview_kind = (
+                            f"denoised x0 prediction, sigma={sigma_value:.5f}"
+                        )
+
+                    preview = _decode_hunyuan_latents_preview(
+                        self.pipeline,
+                        preview_latents,
+                        self.max_size,
+                    )
+                    self.progress.update_absolute(
+                        current,
+                        self.total_steps,
+                        preview=("JPEG", preview.copy(), None),
+                    )
+                    logger.info(
+                        "Diffusion live preview %d/%d: %s",
+                        current,
+                        self.total_steps,
+                        preview_kind,
+                    )
+                except torch.cuda.OutOfMemoryError as exc:
+                    self.enabled = False
+                    self.disabled_reason = "CUDA OOM during preview decode"
+                    logger.warning(
+                        "Diffusion live preview disabled after CUDA OOM; "
+                        "sampling will continue without previews: %s",
+                        exc,
+                    )
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    self.progress.update_absolute(
+                        current,
+                        self.total_steps,
+                    )
+                except Exception as exc:
+                    self.enabled = False
+                    self.disabled_reason = str(exc)
+                    logger.warning(
+                        "Diffusion live preview disabled after decode error; "
+                        "sampling will continue: %s",
+                        exc,
+                    )
+                    self.progress.update_absolute(
+                        current,
+                        self.total_steps,
+                    )
+            elif self.progress is not None:
+                self.progress.update_absolute(
+                    current,
+                    self.total_steps,
+                )
+
+            return step_output
+
+        self.scheduler.step = step_with_preview
+        logger.warning(
+            "Diffusion live preview enabled: denoised x0 prediction every "
+            "%d step(s), max side %d px. Full VAE preview decoding can "
+            "substantially increase runtime and memory traffic with "
+            "CPU/disk offload.",
+            self.every_steps,
+            self.max_size,
+        )
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.scheduler is not None and self.original_step is not None:
+            self.scheduler.step = self.original_step
+        return False
 
 
 def cleanup_temp_files(paths: List[str]) -> None:
@@ -2664,6 +3055,28 @@ class HunyuanInstructGenerate:
                         "• off: Keep VAE on GPU at all times (fastest)."
                     )
                 }),
+                "diffusion_preview": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": (
+                        "Decode and display the model's denoised x0 prediction while "
+                        "Text-to-Image generation is running. Each preview performs "
+                        "an additional full VAE decode and can be much slower with "
+                        "BF16 CPU/disk offload."
+                    )
+                }),
+                "diffusion_preview_every": ("INT", {
+                    "default": 5,
+                    "min": 1,
+                    "max": 50,
+                    "tooltip": "Show one denoised VAE preview every N diffusion steps."
+                }),
+                "diffusion_preview_max_size": ("INT", {
+                    "default": 512,
+                    "min": 128,
+                    "max": 2048,
+                    "step": 64,
+                    "tooltip": "Maximum width or height of the live T2I diffusion preview."
+                }),
             }
         }
 
@@ -2682,6 +3095,9 @@ class HunyuanInstructGenerate:
         verbose: int = 0,
         vae_tiling: str = "auto",
         vae_offload: str = "auto",
+        diffusion_preview: bool = False,
+        diffusion_preview_every: int = 5,
+        diffusion_preview_max_size: int = 512,
     ) -> Tuple[torch.Tensor, str, str]:
         """Generate image from text prompt."""
 
@@ -2777,17 +3193,24 @@ class HunyuanInstructGenerate:
             # uses @torch.no_grad(), and inference_mode() conflicts with
             # accelerate's device dispatch hooks when device_map='auto' is used,
             # causing silent CUDA crashes.
-            result = model.generate_image(
-                prompt=prompt,
-                image=None,  # No input image for T2I
-                seed=seed,
-                image_size=image_size,
-                use_system_prompt=use_system_prompt_value,
-                system_prompt=custom_system_prompt,  # Only used when use_system_prompt="custom"
-                bot_task=bot_task,
-                max_new_tokens=max_new_tokens,
-                verbose=verbose,
-            )
+            with _HunyuanDiffusionPreview(
+                model=model,
+                enabled=diffusion_preview,
+                total_steps=steps,
+                every_steps=diffusion_preview_every,
+                max_size=diffusion_preview_max_size,
+            ) as preview_hook:
+                result = model.generate_image(
+                    prompt=prompt,
+                    image=None,  # No input image for T2I
+                    seed=seed,
+                    image_size=image_size,
+                    use_system_prompt=use_system_prompt_value,
+                    system_prompt=custom_system_prompt,  # Only used when use_system_prompt="custom"
+                    bot_task=bot_task,
+                    max_new_tokens=max_new_tokens,
+                    verbose=verbose,
+                )
 
             # Handle return value - Instruct always returns (cot_text, samples_list)
             if isinstance(result, tuple) and len(result) == 2:
@@ -2805,7 +3228,17 @@ class HunyuanInstructGenerate:
                 raise RuntimeError("No image generated")
 
             elapsed = time.time() - start_time
-            status = f"Generated in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | Mode: {bot_task}"
+            preview_status = "off"
+            if diffusion_preview:
+                preview_status = (
+                    "disabled after error"
+                    if preview_hook.disabled_reason
+                    else f"every {max(1, int(diffusion_preview_every))} step(s)"
+                )
+            status = (
+                f"Generated in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | "
+                f"Mode: {bot_task} | Diffusion preview: {preview_status}"
+            )
 
             logger.info(f"Generation complete: {elapsed:.1f}s")
             if cot_text:
@@ -3000,6 +3433,27 @@ class HunyuanInstructImageEdit:
                     "max": 2,
                     "tooltip": "Verbosity level. 0=silent (recommended), 1=info (shows full system prompt), 2=debug"
                 }),
+                "diffusion_preview": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": (
+                        "Decode and display the model's denoised x0 prediction while Image Edit is running. "
+                        "Each preview performs an additional full VAE decode and can be much slower "
+                        "with BF16 CPU/disk offload."
+                    )
+                }),
+                "diffusion_preview_every": ("INT", {
+                    "default": 5,
+                    "min": 1,
+                    "max": 50,
+                    "tooltip": "Show one VAE preview every N diffusion steps."
+                }),
+                "diffusion_preview_max_size": ("INT", {
+                    "default": 512,
+                    "min": 128,
+                    "max": 2048,
+                    "step": 64,
+                    "tooltip": "Maximum width or height of the live diffusion preview."
+                }),
             }
         }
 
@@ -3018,6 +3472,9 @@ class HunyuanInstructImageEdit:
         flow_shift: float = 2.8,
         max_new_tokens: int = 2048,
         verbose: int = 0,
+        diffusion_preview: bool = False,
+        diffusion_preview_every: int = 5,
+        diffusion_preview_max_size: int = 512,
     ) -> Tuple[torch.Tensor, str, str]:
         """Edit image based on instruction."""
 
@@ -3093,18 +3550,25 @@ class HunyuanInstructImageEdit:
             else:
                 image_size = f"{height}x{width}"
             logger.info(f"  Resolution: {image_size}")
-            result = model.generate_image(
-                prompt=instruction,
-                image=temp_path,  # Single image path
-                seed=seed,
-                image_size=image_size,
-                use_system_prompt=use_system_prompt_value,
-                system_prompt=custom_system_prompt,
-                bot_task=bot_task,
-                infer_align_image_size=align_output_size and image_size == "auto",
-                max_new_tokens=max_new_tokens,
-                verbose=verbose,
-            )
+            with _HunyuanDiffusionPreview(
+                model=model,
+                enabled=diffusion_preview,
+                total_steps=steps,
+                every_steps=diffusion_preview_every,
+                max_size=diffusion_preview_max_size,
+            ) as preview_hook:
+                result = model.generate_image(
+                    prompt=instruction,
+                    image=temp_path,  # Single image path
+                    seed=seed,
+                    image_size=image_size,
+                    use_system_prompt=use_system_prompt_value,
+                    system_prompt=custom_system_prompt,
+                    bot_task=bot_task,
+                    infer_align_image_size=align_output_size and image_size == "auto",
+                    max_new_tokens=max_new_tokens,
+                    verbose=verbose,
+                )
 
             # Handle return value
             if isinstance(result, tuple) and len(result) == 2:
@@ -3121,7 +3585,17 @@ class HunyuanInstructImageEdit:
                 raise RuntimeError("No image generated")
 
             elapsed = time.time() - start_time
-            status = f"Edited in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | Mode: {bot_task}"
+            preview_status = "off"
+            if diffusion_preview:
+                preview_status = (
+                    "disabled after error"
+                    if preview_hook.disabled_reason
+                    else f"every {max(1, int(diffusion_preview_every))} step(s)"
+                )
+            status = (
+                f"Edited in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | "
+                f"Mode: {bot_task} | Diffusion preview: {preview_status}"
+            )
 
             logger.info(f"Edit complete: {elapsed:.1f}s")
 
@@ -3636,6 +4110,26 @@ class HunyuanInstructTiledRefine:
                         "×4 creates 4x4 = 16 tiles; ×8 creates 8x8 = 64 tiles."
                     ),
                 }),
+                "tiled_preview": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": (
+                        "Display the enlarged canvas after completed tiles are blended. "
+                        "This preview is inexpensive because it does not perform extra VAE decodes."
+                    ),
+                }),
+                "tiled_preview_every": ("INT", {
+                    "default": 1,
+                    "min": 1,
+                    "max": 64,
+                    "tooltip": "Update the canvas preview every N completed tiles.",
+                }),
+                "tiled_preview_max_size": ("INT", {
+                    "default": 1024,
+                    "min": 256,
+                    "max": 2048,
+                    "step": 64,
+                    "tooltip": "Maximum width or height of the tiled canvas preview.",
+                }),
             }
         }
 
@@ -3774,6 +4268,9 @@ class HunyuanInstructTiledRefine:
         feather: int = 128,
         refine_strength: float = 0.25,
         max_tiles: int = 0,
+        tiled_preview: bool = True,
+        tiled_preview_every: int = 1,
+        tiled_preview_max_size: int = 1024,
     ) -> Tuple[torch.Tensor, str]:
         multiplier = self._parse_multiplier(scale_multiplier)
 
@@ -3856,6 +4353,23 @@ class HunyuanInstructTiledRefine:
 
         editor = HunyuanInstructImageEdit()
         progress = ProgressBar(len(tile_plan)) if ProgressBar is not None else None
+
+        preview_canvas = None
+        preview_width = 0
+        preview_height = 0
+        if tiled_preview and progress is not None:
+            preview_scale = min(
+                1.0,
+                max(256, int(tiled_preview_max_size))
+                / max(target_width, target_height),
+            )
+            preview_width = max(1, int(round(target_width * preview_scale)))
+            preview_height = max(1, int(round(target_height * preview_scale)))
+            preview_canvas = base_pil.resize(
+                (preview_width, preview_height),
+                Image.Resampling.BILINEAR,
+            )
+
         start_time = time.time()
 
         for tile_index, (x0, x1, y0, y1) in enumerate(tile_plan):
@@ -3927,6 +4441,7 @@ class HunyuanInstructTiledRefine:
                 flow_shift=float(flow_shift),
                 max_new_tokens=256,
                 verbose=0,
+                diffusion_preview=False,
             )
 
             if str(tile_status).startswith("Error:"):
@@ -3970,7 +4485,52 @@ class HunyuanInstructTiledRefine:
             weights[top:bottom, left:right] += mask
 
             if progress is not None:
-                progress.update(1)
+                completed = tile_index + 1
+                show_canvas = (
+                    tiled_preview
+                    and preview_canvas is not None
+                    and (
+                        completed == 1
+                        or completed % max(1, int(tiled_preview_every)) == 0
+                        or completed == len(tile_plan)
+                    )
+                )
+
+                if show_canvas:
+                    region_weights = weights[top:bottom, left:right]
+                    region_covered = region_weights[..., 0] > 0
+                    region_np = base_np[top:bottom, left:right].copy()
+                    normalized_region = (
+                        accum[top:bottom, left:right]
+                        / np.maximum(region_weights, 1e-6)
+                    )
+                    region_np[region_covered] = normalized_region[region_covered]
+                    region_pil = Image.fromarray(
+                        np.clip(region_np * 255.0, 0, 255).astype(np.uint8),
+                        mode="RGB",
+                    )
+
+                    px0 = int(round(left * preview_width / target_width))
+                    px1 = int(round(right * preview_width / target_width))
+                    py0 = int(round(top * preview_height / target_height))
+                    py1 = int(round(bottom * preview_height / target_height))
+                    px1 = max(px0 + 1, min(preview_width, px1))
+                    py1 = max(py0 + 1, min(preview_height, py1))
+                    preview_region = region_pil.resize(
+                        (px1 - px0, py1 - py0),
+                        Image.Resampling.BILINEAR,
+                    )
+                    preview_canvas.paste(preview_region, (px0, py0))
+                    progress.update_absolute(
+                        completed,
+                        len(tile_plan),
+                        preview=("JPEG", preview_canvas.copy(), None),
+                    )
+                else:
+                    progress.update_absolute(
+                        completed,
+                        len(tile_plan),
+                    )
 
         covered = weights[..., 0] > 0
         result_np = base_np.copy()
@@ -3989,7 +4549,8 @@ class HunyuanInstructTiledRefine:
             f"Tiled refinement complete: {len(tile_plan)}/{planned_count} tiles, "
             f"{base_width}x{base_height} {scale_multiplier} -> "
             f"{target_width}x{target_height}, grid {grid_count}x{grid_count}, "
-            f"{elapsed / 60.0:.1f} min, base seed {seed}."
+            f"{elapsed / 60.0:.1f} min, base seed {seed}, "
+            f"canvas preview {'on' if tiled_preview else 'off'}."
         )
         logger.info(status)
         return (result_tensor, status)
