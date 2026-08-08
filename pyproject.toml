@@ -1,7 +1,7 @@
 [project]
 name = "hunyuanimage3-low-memory"
-version = "0.3.0"
-description = "Unofficial low-memory BF16 CUDA/CPU/disk-offload fork for HunyuanImage-3.0 Instruct"
+version = "0.4.0"
+description = "Low-memory BF16 CUDA/CPU/SSD-offload ComfyUI nodes for HunyuanImage-3.0-Instruct"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dynamic = ["dependencies"]
@@ -16,7 +16,6 @@ dependencies = { file = ["requirements.txt"] }
 
 [project.urls]
 Repository = "https://github.com/foxidermist/hunyuanimage3-low-memory"
-Documentation = "https://github.com/foxidermist/hunyuanimage3-low-memory/blob/main/LOW_MEMORY_BF16.md"
 "Bug Tracker" = "https://github.com/foxidermist/hunyuanimage3-low-memory/issues"
 
 [tool.comfy]
