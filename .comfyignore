@@ -1,8 +1,13 @@
+# Repository / release metadata not needed in the Registry package
 .github/
-patches/
-tools/
-quantization/
+.gitattributes
+.gitignore
+RELEASE_NOTES_*.md
+CLEANUP_*.ps1
+*.zip
+
+# Editor / cache files
+.vscode/
+.idea/
 __pycache__/
 *.pyc
-*.pyo
-packages_before_hunyuan_fix.txt

@@ -1,4 +1,4 @@
-name: Publish to Comfy registry
+name: Publish to Comfy Registry
 
 on:
   workflow_dispatch:
@@ -10,13 +10,11 @@ on:
 
 jobs:
   publish-node:
-    name: Publish Custom Node to registry
+    name: Publish Custom Node
     runs-on: ubuntu-latest
-
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
-
+        uses: actions/checkout@v7
       - name: Publish Custom Node
         uses: Comfy-Org/publish-node-action@main
         with:

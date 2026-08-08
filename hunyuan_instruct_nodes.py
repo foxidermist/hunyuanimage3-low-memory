@@ -8,7 +8,7 @@ These models support:
 - Image-to-Image editing
 - Multi-image fusion (up to 3 images)
 - Block swap for NF4, INT8, and BF16 (CPU↔GPU block swapping)
-- Experimental low-memory BF16 CUDA/CPU/disk offload
+- Low-memory BF16 CUDA/CPU/disk offload
 
 Original author: Eric Hiss (GitHub: EricRollei)
 License: Dual License (Non-Commercial and Commercial Use)
@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageFilter
 
 # ComfyUI imports
 try:
@@ -289,7 +289,6 @@ def _patch_siglip2_position_embedding_for_disk_offload(model: Any) -> bool:
     position_embedding = getattr(embeddings, "position_embedding", None)
 
     if embeddings is None or position_embedding is None:
-        logger.debug("  SigLIP2 disk-offload patch skipped: embeddings not found")
         return False
 
     if getattr(embeddings, "_hunyuan_position_embedding_offload_patch", False):
@@ -365,7 +364,7 @@ def _patch_siglip2_position_embedding_for_disk_offload(model: Any) -> bool:
                     best_prefix = module_name
                     mapped_device = device
 
-    logger.warning(
+    logger.info(
         "  Compatibility fix: patched SigLIP2 positional embedding access for "
         f"SSD/CPU offload via {patch_target}"
         + (
@@ -429,7 +428,7 @@ def _patch_multihead_attention_offload_hooks(model: Any) -> int:
 
         if _enable_on_hook(hook):
             patched += 1
-            logger.warning(
+            logger.info(
                 "  Compatibility fix: enabled Accelerate submodule preloading "
                 f"for MultiheadAttention '{module_name}'."
             )
@@ -449,14 +448,10 @@ def _patch_multihead_attention_offload_hooks(model: Any) -> int:
                 already_enabled += 1
 
     if patched or already_enabled:
-        logger.warning(
+        logger.info(
             "  MultiheadAttention offload compatibility: "
             f"{patched} hooks patched, {already_enabled} already compatible; "
             f"{meta_out_proj} modules had meta out_proj parameters."
-        )
-    else:
-        logger.debug(
-            "  MultiheadAttention offload patch found no Accelerate hooks to modify."
         )
 
     return patched
@@ -1057,6 +1052,759 @@ def pil_to_tensor(pil_image: Image.Image) -> torch.Tensor:
 
 
 
+def mask_tensor_to_pil(mask_tensor: torch.Tensor) -> Image.Image:
+    """Convert a ComfyUI MASK tensor into an 8-bit grayscale PIL image.
+
+    White pixels mean "preserve the source image".
+    Black pixels mean "allow diffusion to edit".
+    """
+    if not isinstance(mask_tensor, torch.Tensor):
+        raise TypeError("preserve_mask must be a torch.Tensor")
+
+    mask = mask_tensor.detach().float().cpu()
+
+    if mask.dim() == 4:
+        mask = mask[0]
+        if mask.dim() == 3:
+            mask = mask[..., 0]
+    elif mask.dim() == 3:
+        mask = mask[0]
+    elif mask.dim() != 2:
+        raise ValueError(
+            f"Unsupported preserve-mask shape: {tuple(mask.shape)}"
+        )
+
+    mask_np = (
+        mask.clamp(0.0, 1.0).numpy() * 255.0
+    ).round().astype(np.uint8)
+    return Image.fromarray(mask_np, mode="L")
+
+
+def _resize_and_center_crop_geometry(
+    source_size: Tuple[int, int],
+    target_size: Tuple[int, int],
+) -> Tuple[Tuple[int, int], Tuple[int, int, int, int]]:
+    """Return the exact resize and center-crop geometry used by Hunyuan.
+
+    Both tuples use PIL order: (width, height).
+    """
+    source_width, source_height = source_size
+    target_width, target_height = target_size
+
+    if min(source_width, source_height, target_width, target_height) <= 0:
+        raise ValueError(
+            "Source and target dimensions must be positive, got "
+            f"{source_size} -> {target_size}"
+        )
+
+    target_ratio = target_height / target_width
+    source_ratio = source_height / source_width
+
+    if source_ratio < target_ratio:
+        resize_height = target_height
+        resize_width = int(
+            round(target_height / source_height * source_width)
+        )
+    else:
+        resize_width = target_width
+        resize_height = int(
+            round(target_width / source_width * source_height)
+        )
+
+    crop_top = int(round((resize_height - target_height) / 2.0))
+    crop_left = int(round((resize_width - target_width) / 2.0))
+    crop_box = (
+        crop_left,
+        crop_top,
+        crop_left + target_width,
+        crop_top + target_height,
+    )
+    return (resize_width, resize_height), crop_box
+
+
+def _resize_and_center_crop(
+    image: Image.Image,
+    target_size: Tuple[int, int],
+    resample,
+) -> Tuple[Image.Image, Tuple[int, int], Tuple[int, int, int, int]]:
+    """Resize while preserving aspect ratio, then apply a center crop."""
+    resize_size, crop_box = _resize_and_center_crop_geometry(
+        image.size,
+        target_size,
+    )
+    transformed = image.resize(
+        resize_size,
+        resample=resample,
+    ).crop(crop_box)
+    return transformed, resize_size, crop_box
+
+
+def _prepare_latent_preserve_mask(
+    aligned_mask_pil: Image.Image,
+    latent_size: Tuple[int, int],
+    expand_px: int,
+    feather_px: int,
+    strength: float,
+) -> torch.Tensor:
+    """Create a [1,1,H,W] white=preserve mask for latent blending.
+
+    The mask must already use exactly the same resize and center crop as the
+    source image encoded into the initial diffusion canvas.
+    """
+    latent_width, latent_height = latent_size
+
+    mask = aligned_mask_pil.convert("L")
+    expand_px = max(0, min(64, int(expand_px)))
+    feather_px = max(0, min(128, int(feather_px)))
+    strength = float(min(max(strength, 0.0), 1.0))
+
+    if expand_px > 0:
+        kernel = expand_px * 2 + 1
+        mask = mask.filter(ImageFilter.MaxFilter(kernel))
+
+    if feather_px > 0:
+        mask = mask.filter(
+            ImageFilter.GaussianBlur(radius=float(feather_px))
+        )
+
+    mask = mask.resize(
+        (latent_width, latent_height),
+        (
+            Image.Resampling.NEAREST
+            if feather_px == 0
+            else Image.Resampling.BILINEAR
+        ),
+    )
+
+    mask_array = np.asarray(mask, dtype=np.float32) / 255.0
+    mask_array = np.clip(mask_array * strength, 0.0, 1.0)
+    return torch.from_numpy(mask_array)[None, None]
+
+
+
+def _prepare_final_pixel_preserve_mask(
+    mask_pil: Image.Image,
+    output_size: Tuple[int, int],
+    expand_px: int,
+    feather_px: int,
+) -> Image.Image:
+    """Prepare an output-resolution white=preserve pixel mask."""
+    mask = mask_pil.convert("L")
+    if mask.size != output_size:
+        mask = mask.resize(output_size, Image.Resampling.BILINEAR)
+
+    expand_px = max(0, min(64, int(expand_px)))
+    feather_px = max(0, min(128, int(feather_px)))
+
+    if expand_px > 0:
+        mask = mask.filter(ImageFilter.MaxFilter(expand_px * 2 + 1))
+    if feather_px > 0:
+        mask = mask.filter(
+            ImageFilter.GaussianBlur(radius=float(feather_px))
+        )
+    return mask
+
+
+def _apply_final_pixel_preserve(
+    generated_image: Image.Image,
+    source_image: Image.Image,
+    preserve_mask: torch.Tensor,
+    expand_px: int = 2,
+    feather_px: int = 4,
+) -> Tuple[Image.Image, float]:
+    """Restore source RGB pixels under the white preserve mask.
+
+    Source and mask are aligned to the generated output with one shared
+    aspect-preserving resize and center crop when their dimensions differ.
+    Returns the composited RGB image and weighted mask coverage.
+    """
+    generated = generated_image.convert("RGB")
+    source = source_image.convert("RGB")
+    mask = mask_tensor_to_pil(preserve_mask).convert("L")
+
+    if mask.size != source.size:
+        mask = mask.resize(source.size, Image.Resampling.BILINEAR)
+
+    if source.size != generated.size:
+        source, resize_size, crop_box = _resize_and_center_crop(
+            source,
+            generated.size,
+            Image.Resampling.LANCZOS,
+        )
+        mask = mask.resize(
+            resize_size,
+            Image.Resampling.BILINEAR,
+        ).crop(crop_box)
+
+    mask = _prepare_final_pixel_preserve_mask(
+        mask,
+        generated.size,
+        expand_px=expand_px,
+        feather_px=feather_px,
+    )
+
+    coverage = float(
+        np.asarray(mask, dtype=np.float32).mean() / 255.0
+    )
+    composited = Image.composite(source, generated, mask)
+    return composited.convert("RGB"), coverage
+
+
+def _resolve_official_source_bucket(
+    model,
+    source_image: Image.Image,
+) -> Tuple[str, int, int, str]:
+    """Resolve the source bucket from Hunyuan's own resolution group.
+
+    Returns (label, width, height, source).
+    """
+    processor = getattr(model, "image_processor", None)
+    resolution_group = getattr(processor, "vae_reso_group", None)
+    get_target_size = getattr(
+        resolution_group,
+        "get_target_size",
+        None,
+    )
+
+    if callable(get_target_size):
+        target = get_target_size(
+            source_image.width,
+            source_image.height,
+        )
+        if (
+            isinstance(target, (tuple, list))
+            and len(target) == 2
+        ):
+            width = int(target[0])
+            height = int(target[1])
+            if width > 0 and height > 0:
+                label = (
+                    f"{width}x{height} "
+                    "(official Hunyuan source bucket)"
+                )
+                return label, width, height, "official"
+
+    label, width, height = _nearest_native_resolution(
+        source_image.width,
+        source_image.height,
+        log_context="Source image fallback",
+    )
+    return label, width, height, "fallback"
+
+
+def _extract_vae_latents(encoded) -> torch.Tensor:
+    """Extract deterministic latents from common diffusers VAE outputs."""
+    latent_dist = getattr(encoded, "latent_dist", None)
+    if latent_dist is not None:
+        if hasattr(latent_dist, "mode"):
+            return latent_dist.mode()
+        if hasattr(latent_dist, "mean"):
+            return latent_dist.mean
+
+    latents = getattr(encoded, "latents", None)
+    if latents is not None:
+        return latents
+
+    if isinstance(encoded, (tuple, list)) and encoded:
+        return encoded[0]
+
+    raise RuntimeError(
+        "Could not extract source latents from the Hunyuan VAE encoder"
+    )
+
+
+def _encode_hunyuan_source_latents(
+    pipeline,
+    source_image: Image.Image,
+    execution_device: torch.device,
+) -> torch.Tensor:
+    """Encode one source image into the latent space used by HunyuanImage3."""
+    if pipeline is None or getattr(pipeline, "vae", None) is None:
+        raise RuntimeError("Hunyuan pipeline VAE is not available")
+
+    vae = pipeline.vae
+
+    # Do not use pipeline.image_processor.preprocess() here. Hunyuan creates
+    # VaeImageProcessor with model.config.vae_downsample_factor, which may be
+    # a list. Diffusers' input resize path expects a scalar scale factor and
+    # can fail with "unsupported operand type(s) for %: int and list".
+    image_array = (
+        np.asarray(source_image.convert("RGB"), dtype=np.float32)
+        / 255.0
+    )
+    image_tensor = torch.from_numpy(
+        np.ascontiguousarray(image_array)
+    ).permute(2, 0, 1).unsqueeze(0)
+    image_tensor = image_tensor * 2.0 - 1.0
+    image_tensor = image_tensor.to(
+        device=execution_device,
+        dtype=torch.float32,
+    )
+
+    temporal_vae = hasattr(vae, "ffactor_temporal")
+    if temporal_vae and image_tensor.dim() == 4:
+        image_tensor = image_tensor.unsqueeze(2)
+
+    with torch.no_grad():
+        with torch.autocast(
+            device_type="cuda",
+            dtype=torch.float16,
+            enabled=execution_device.type == "cuda",
+        ):
+            encoded = vae.encode(image_tensor)
+            source_latents = _extract_vae_latents(encoded)
+
+    if temporal_vae and source_latents.dim() == 5:
+        if source_latents.shape[2] != 1:
+            raise RuntimeError(
+                "Unexpected temporal source-latent shape: "
+                f"{tuple(source_latents.shape)}"
+            )
+        source_latents = source_latents.squeeze(2)
+
+    vae_config = getattr(vae, "config", None)
+    shift_factor = getattr(vae_config, "shift_factor", None)
+    if shift_factor is not None:
+        source_latents = source_latents - shift_factor
+
+    scaling_factor = getattr(vae_config, "scaling_factor", None)
+    if scaling_factor is not None:
+        source_latents = source_latents * scaling_factor
+
+    return source_latents.detach()
+
+
+class _HunyuanLatentPreserveMask:
+    """Best-effort source preservation for HunyuanImage3 I2I.
+
+    Sampling starts from the pipeline's ordinary random-noise latents. After
+    each scheduler step, white mask regions are blended back toward the source
+    latent trajectory while black regions keep the model-generated latent.
+
+    This is not native masked inpainting. Large pose, scale, or composition
+    changes can still make a protected region look misaligned with its newly
+    generated surroundings.
+    """
+
+    def __init__(
+        self,
+        model,
+        enabled: bool,
+        source_image: Optional[Image.Image],
+        preserve_mask: Optional[torch.Tensor],
+        expand_px: int = 0,
+        feather_px: int = 8,
+        strength: float = 1.0,
+    ):
+        self.model = model
+        self.enabled = bool(
+            enabled
+            and source_image is not None
+            and preserve_mask is not None
+        )
+        self.source_image = (
+            source_image.convert("RGB").copy()
+            if source_image is not None
+            else None
+        )
+        self.mask_pil = (
+            mask_tensor_to_pil(preserve_mask)
+            if preserve_mask is not None
+            else None
+        )
+        self.expand_px = max(0, int(expand_px))
+        self.feather_px = max(0, int(feather_px))
+        self.strength = float(min(max(strength, 0.0), 1.0))
+
+        self.pipeline = None
+        self.scheduler = None
+        self.original_step = None
+        self.original_prepare_latents = None
+
+        self.source_latents = None
+        self.mask_latents = None
+        self.initial_noise = None
+        self.disabled_reason = ""
+        self._warned = False
+
+    @staticmethod
+    def _call_argument(
+        args,
+        kwargs,
+        position: int,
+        name: str,
+    ):
+        if name in kwargs:
+            return kwargs[name]
+        if len(args) > position:
+            return args[position]
+        raise RuntimeError(
+            f"Call argument '{name}' is unavailable"
+        )
+
+    @staticmethod
+    def _extract_prev_sample(step_output):
+        if hasattr(step_output, "prev_sample"):
+            return step_output.prev_sample
+        if isinstance(step_output, (tuple, list)) and step_output:
+            return step_output[0]
+        raise RuntimeError(
+            "Could not extract prev_sample from scheduler output"
+        )
+
+    @staticmethod
+    def _replace_prev_sample(step_output, new_prev_sample):
+        if hasattr(step_output, "prev_sample"):
+            try:
+                step_output.prev_sample = new_prev_sample
+                if isinstance(step_output, dict):
+                    step_output["prev_sample"] = new_prev_sample
+                return step_output
+            except Exception:
+                try:
+                    return step_output.__class__(
+                        prev_sample=new_prev_sample
+                    )
+                except Exception:
+                    pass
+
+        if isinstance(step_output, tuple):
+            values = list(step_output)
+            values[0] = new_prev_sample
+            return tuple(values)
+
+        if isinstance(step_output, list):
+            values = list(step_output)
+            values[0] = new_prev_sample
+            return values
+
+        raise RuntimeError(
+            "Could not replace prev_sample in scheduler output"
+        )
+
+    @staticmethod
+    def _sigma_at(
+        sigmas,
+        index: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        index = max(0, min(int(index), len(sigmas) - 1))
+        sigma = sigmas[index]
+        if not torch.is_tensor(sigma):
+            sigma = torch.tensor(sigma)
+        return sigma.to(device=device, dtype=torch.float32)
+
+    def _disable(self, reason: str) -> None:
+        self.enabled = False
+        self.disabled_reason = reason
+        if not self._warned:
+            logger.warning(
+                "Latent preserve mask disabled; continuing with standard I2I: %s",
+                reason,
+            )
+            self._warned = True
+
+    def _align_source_and_mask(
+        self,
+        target_size: Tuple[int, int],
+    ) -> Tuple[
+        Image.Image,
+        Image.Image,
+        Tuple[int, int],
+        Tuple[int, int, int, int],
+    ]:
+        if self.source_image is None or self.mask_pil is None:
+            raise RuntimeError("Source image or preserve mask is unavailable")
+
+        mask = self.mask_pil
+        if mask.size != self.source_image.size:
+            mask = mask.resize(
+                self.source_image.size,
+                Image.Resampling.BILINEAR,
+            )
+
+        source_aligned, resize_size, crop_box = _resize_and_center_crop(
+            self.source_image,
+            target_size,
+            Image.Resampling.LANCZOS,
+        )
+
+        # Apply exactly the same resize size and crop box to the mask.
+        mask_aligned = mask.resize(
+            resize_size,
+            Image.Resampling.BILINEAR,
+        ).crop(crop_box)
+
+        return source_aligned, mask_aligned, resize_size, crop_box
+
+    def _prepare_preserve_state(
+        self,
+        prepared_noise: torch.Tensor,
+        image_size,
+    ) -> torch.Tensor:
+        if self.mask_pil is None or self.source_image is None:
+            raise RuntimeError("Source image or preserve mask is unavailable")
+
+        extrema = self.mask_pil.getextrema()
+        if extrema == (0, 0):
+            raise RuntimeError(
+                "Preserve mask is empty; paint white areas to protect them"
+            )
+
+        if not isinstance(image_size, (tuple, list)) or len(image_size) != 2:
+            raise RuntimeError(
+                f"Unexpected pipeline image_size: {image_size!r}"
+            )
+
+        # Pipeline order is [height, width].
+        pixel_height = int(image_size[0])
+        pixel_width = int(image_size[1])
+        target_size = (pixel_width, pixel_height)
+        source_aligned, mask_aligned, _, _ = (
+            self._align_source_and_mask(target_size)
+        )
+
+        source_latents = _encode_hunyuan_source_latents(
+            self.pipeline,
+            source_aligned,
+            execution_device=prepared_noise.device,
+        ).to(
+            device=prepared_noise.device,
+            dtype=torch.float32,
+        )
+
+        if source_latents.dim() != 4:
+            raise RuntimeError(
+                "Expected four-dimensional source latents, got "
+                f"{tuple(source_latents.shape)}"
+            )
+
+        if source_latents.shape[1] != prepared_noise.shape[1]:
+            raise RuntimeError(
+                "Source/noise latent channel mismatch: "
+                f"{source_latents.shape[1]} vs "
+                f"{prepared_noise.shape[1]}"
+            )
+
+        if source_latents.shape[-2:] != prepared_noise.shape[-2:]:
+            logger.warning(
+                "Source latent spatial size %s differs from pipeline "
+                "noise %s; applying compatibility interpolation.",
+                tuple(source_latents.shape[-2:]),
+                tuple(prepared_noise.shape[-2:]),
+            )
+            source_latents = torch.nn.functional.interpolate(
+                source_latents,
+                size=prepared_noise.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+
+        batch_size = int(prepared_noise.shape[0])
+        if source_latents.shape[0] == 1 and batch_size > 1:
+            source_latents = source_latents.expand(
+                batch_size,
+                -1,
+                -1,
+                -1,
+            )
+        elif source_latents.shape[0] != batch_size:
+            raise RuntimeError(
+                "Source/noise batch mismatch: "
+                f"{source_latents.shape[0]} vs {batch_size}"
+            )
+
+        latent_height = int(prepared_noise.shape[-2])
+        latent_width = int(prepared_noise.shape[-1])
+        mask_latents = _prepare_latent_preserve_mask(
+            aligned_mask_pil=mask_aligned,
+            latent_size=(latent_width, latent_height),
+            expand_px=self.expand_px,
+            feather_px=self.feather_px,
+            strength=self.strength,
+        ).to(
+            device=prepared_noise.device,
+            dtype=torch.float32,
+        )
+
+        noise_f32 = prepared_noise.detach().to(dtype=torch.float32)
+
+        # Keep the pipeline's original noise initialization for the whole
+        # canvas. Only white mask regions are re-locked after each step.
+        mask_f32 = mask_latents.clamp(0.0, 1.0)
+
+        self.source_latents = source_latents.detach()
+        self.mask_latents = mask_f32.detach()
+        self.initial_noise = noise_f32.detach()
+
+        return prepared_noise
+
+    def apply_clean_preview(
+        self,
+        clean_latents: torch.Tensor,
+    ) -> torch.Tensor:
+        """Blend source x0 into an intermediate clean-latent preview."""
+        if (
+            not self.enabled
+            or self.source_latents is None
+            or self.mask_latents is None
+        ):
+            return clean_latents
+
+        source = self.source_latents.to(
+            device=clean_latents.device,
+            dtype=torch.float32,
+        )
+        mask = self.mask_latents.to(
+            device=clean_latents.device,
+            dtype=torch.float32,
+        )
+        clean_f32 = clean_latents.to(dtype=torch.float32)
+        blended = mask * source + (1.0 - mask) * clean_f32
+        return blended.to(dtype=clean_latents.dtype)
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+
+        try:
+            self.pipeline = self.model.pipeline
+            self.scheduler = self.pipeline.scheduler
+            self.original_step = self.scheduler.step
+            self.original_prepare_latents = self.pipeline.prepare_latents
+        except Exception as exc:
+            self._disable(str(exc))
+            return self
+
+        original_prepare_latents = self.original_prepare_latents
+        original_step = self.original_step
+
+        @functools.wraps(original_prepare_latents)
+        def prepare_latents_with_preserve_mask(*args, **kwargs):
+            prepared_noise = original_prepare_latents(
+                *args,
+                **kwargs,
+            )
+
+            if not self.enabled:
+                return prepared_noise
+
+            try:
+                image_size = self._call_argument(
+                    args,
+                    kwargs,
+                    2,
+                    "image_size",
+                )
+                return self._prepare_preserve_state(
+                    prepared_noise,
+                    image_size,
+                )
+            except Exception as exc:
+                self._disable(str(exc))
+                return prepared_noise
+
+        @functools.wraps(original_step)
+        def step_with_latent_preserve(*args, **kwargs):
+            if (
+                not self.enabled
+                or self.source_latents is None
+                or self.mask_latents is None
+                or self.initial_noise is None
+            ):
+                return original_step(*args, **kwargs)
+
+            step_index_before = getattr(
+                self.scheduler,
+                "step_index",
+                None,
+            )
+            sigmas = getattr(self.scheduler, "sigmas", None)
+
+            try:
+                if sigmas is None:
+                    raise RuntimeError(
+                        "Scheduler sigmas are unavailable"
+                    )
+
+                if step_index_before is None:
+                    timestep = self._call_argument(
+                        args,
+                        kwargs,
+                        1,
+                        "timestep",
+                    )
+                    index_for_timestep = getattr(
+                        self.scheduler,
+                        "index_for_timestep",
+                        None,
+                    )
+                    if not callable(index_for_timestep):
+                        raise RuntimeError(
+                            "Scheduler cannot resolve the current timestep"
+                        )
+                    step_index_before = index_for_timestep(timestep)
+
+                step_output = original_step(*args, **kwargs)
+                prev_original = self._extract_prev_sample(step_output)
+                prev_sample = prev_original.detach().to(
+                    dtype=torch.float32
+                )
+
+                step_index_after = getattr(
+                    self.scheduler,
+                    "step_index",
+                    None,
+                )
+                if step_index_after is None:
+                    step_index_after = int(step_index_before) + 1
+
+                sigma_next = self._sigma_at(
+                    sigmas,
+                    step_index_after,
+                    prev_sample.device,
+                )
+
+                source_next = (
+                    (1.0 - sigma_next) * self.source_latents
+                    + sigma_next * self.initial_noise
+                )
+                mask = self.mask_latents.clamp(0.0, 1.0)
+                blended = (
+                    mask * source_next
+                    + (1.0 - mask) * prev_sample
+                ).to(dtype=prev_original.dtype)
+
+                return self._replace_prev_sample(
+                    step_output,
+                    blended,
+                )
+            except Exception as exc:
+                self._disable(str(exc))
+                return (
+                    step_output
+                    if "step_output" in locals()
+                    else original_step(*args, **kwargs)
+                )
+
+        self.pipeline.prepare_latents = prepare_latents_with_preserve_mask
+        self.scheduler.step = step_with_latent_preserve
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.scheduler is not None:
+            if self.original_step is not None:
+                self.scheduler.step = self.original_step
+
+        if (
+            self.pipeline is not None
+            and self.original_prepare_latents is not None
+        ):
+            self.pipeline.prepare_latents = self.original_prepare_latents
+
+        return False
+
+
 def _resize_live_preview(
     image: Image.Image,
     max_size: int,
@@ -1087,7 +1835,6 @@ def _preview_payload(
 def _decode_hunyuan_latents_preview(
     pipeline,
     latents: torch.Tensor,
-    max_size: int,
 ) -> Image.Image:
     """Decode one diffusion latent through the model VAE for live preview.
 
@@ -1115,13 +1862,25 @@ def _decode_hunyuan_latents_preview(
     if temporal_vae:
         preview_latents = preview_latents.unsqueeze(2)
 
+    # The low-memory loader wraps vae.decode() with a destructive pre-decode
+    # cleanup intended for the FINAL decode. During diffusion preview that
+    # cleanup would clear transformer/KV state mid-sampling. Bypass only the
+    # wrapper by calling its saved original decode method when available.
+    preview_decode = vae.decode
+    original_decode = getattr(vae, "_original_decode", None)
+    if (
+        getattr(vae, "_prevae_cleanup_patched", False)
+        and callable(original_decode)
+    ):
+        preview_decode = original_decode
+
     with torch.no_grad():
         with torch.autocast(
             device_type="cuda",
             dtype=torch.float16,
             enabled=bool(preview_latents.is_cuda),
         ):
-            decoded = vae.decode(
+            decoded = preview_decode(
                 preview_latents,
                 return_dict=False,
             )[0]
@@ -1146,7 +1905,7 @@ def _decode_hunyuan_latents_preview(
     if not images:
         raise RuntimeError("VAE returned no preview image")
 
-    return _resize_live_preview(images[0], max_size)
+    return images[0].convert("RGB")
 
 
 class _HunyuanDiffusionPreview:
@@ -1176,6 +1935,8 @@ class _HunyuanDiffusionPreview:
         total_steps: int,
         every_steps: int,
         max_size: int,
+        target_size: Optional[Tuple[int, int]] = None,
+        clean_latent_postprocessor=None,
     ):
         self.model = model
         self.enabled = bool(enabled) and ProgressBar is not None
@@ -1192,6 +1953,8 @@ class _HunyuanDiffusionPreview:
         self.original_step = None
         self.step_number = 0
         self.disabled_reason = ""
+        self.target_size = target_size
+        self.clean_latent_postprocessor = clean_latent_postprocessor
 
     @staticmethod
     def _prev_sample(step_output):
@@ -1359,7 +2122,10 @@ class _HunyuanDiffusionPreview:
 
             if show_image:
                 try:
-                    if clean_latents is None:
+                    if current >= self.total_steps:
+                        preview_latents = self._prev_sample(step_output)
+                        preview_kind = "final scheduler latent"
+                    elif clean_latents is None:
                         # Conservative fallback. This may remain noisy until
                         # late steps but keeps sampling alive for unexpected
                         # scheduler variants.
@@ -1378,9 +2144,25 @@ class _HunyuanDiffusionPreview:
                             f"denoised x0 prediction, sigma={sigma_value:.5f}"
                         )
 
+                    if (
+                        current < self.total_steps
+                        and self.clean_latent_postprocessor is not None
+                    ):
+                        preview_latents = self.clean_latent_postprocessor(
+                            preview_latents
+                        )
+
                     preview = _decode_hunyuan_latents_preview(
                         self.pipeline,
                         preview_latents,
+                    )
+                    if self.target_size is not None:
+                        preview = preview.resize(
+                            self.target_size,
+                            Image.Resampling.LANCZOS,
+                        )
+                    preview = _resize_live_preview(
+                        preview,
                         self.max_size,
                     )
                     self.progress.update_absolute(
@@ -1388,12 +2170,7 @@ class _HunyuanDiffusionPreview:
                         self.total_steps,
                         preview=("JPEG", preview.copy(), None),
                     )
-                    logger.info(
-                        "Diffusion live preview %d/%d: %s",
-                        current,
-                        self.total_steps,
-                        preview_kind,
-                    )
+
                 except torch.cuda.OutOfMemoryError as exc:
                     self.enabled = False
                     self.disabled_reason = "CUDA OOM during preview decode"
@@ -1430,11 +2207,8 @@ class _HunyuanDiffusionPreview:
             return step_output
 
         self.scheduler.step = step_with_preview
-        logger.warning(
-            "Diffusion live preview enabled: denoised x0 prediction every "
-            "%d step(s), max side %d px. Full VAE preview decoding can "
-            "substantially increase runtime and memory traffic with "
-            "CPU/disk offload.",
+        logger.info(
+            "Diffusion preview enabled: every %d step(s), max side %d px.",
             self.every_steps,
             self.max_size,
         )
@@ -1472,15 +2246,69 @@ def parse_resolution(resolution_name: str) -> Tuple[str, Optional[int], Optional
         return ("fixed", height, width)
 
 
-def _aggressive_vram_cleanup(model: Any, context: str = "generation") -> None:
-    """
-    Aggressive VRAM cleanup before generation to maximize free memory.
+def _nearest_native_resolution(
+    width: int,
+    height: int,
+    log_context: str = "Input",
+) -> Tuple[str, int, int]:
+    """Return the exact or nearest supported native Hunyuan resolution.
 
-    Clears stale KV cache AND flushes PyTorch's CUDA caching allocator.
-    The caching allocator can hold 50-80GB of reserved-but-unused VRAM
-    after model loading and block swap setup, causing OOM even when
-    actual tensor allocations are well within budget.
+    Returns:
+        (label, width, height)
     """
+    exact = []
+    candidates = []
+
+    target_ratio = max(width, 1) / max(height, 1)
+    target_area = max(width * height, 1)
+
+    for label, value in INSTRUCT_RESOLUTION_PRESETS.items():
+        if value == "auto":
+            continue
+
+        candidate_h, candidate_w = value
+        if candidate_w == width and candidate_h == height:
+            exact.append((label, candidate_w, candidate_h))
+            continue
+
+        candidate_ratio = candidate_w / candidate_h
+        candidate_area = candidate_w * candidate_h
+        score = (
+            abs(math.log(candidate_ratio / target_ratio)) * 4.0
+            + abs(math.log(candidate_area / target_area))
+        )
+        candidates.append(
+            (score, label, candidate_w, candidate_h)
+        )
+
+    if exact:
+        return exact[0]
+
+    if not candidates:
+        return (
+            "1024x1024 (1:1 Square)",
+            1024,
+            1024,
+        )
+
+    _, label, candidate_w, candidate_h = min(
+        candidates,
+        key=lambda item: item[0],
+    )
+    logger.warning(
+        "%s %dx%d is not an exact native bucket; using %s.",
+        log_context,
+        width,
+        height,
+        label,
+    )
+    return label, candidate_w, candidate_h
+
+
+
+def _aggressive_vram_cleanup(model: Any, context: str = "generation") -> None:
+    """Clear stale generation state and release cached CUDA allocations."""
+    _ = context
     # Clear any stale generation cache from previous runs
     if SHARED_UTILS_AVAILABLE and clear_generation_cache:
         clear_generation_cache(model)
@@ -1491,26 +2319,13 @@ def _aggressive_vram_cleanup(model: Any, context: str = "generation") -> None:
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
-    # Log VRAM state after cleanup
-    if torch.cuda.is_available():
-        for i in range(torch.cuda.device_count()):
-            allocated = torch.cuda.memory_allocated(i) / 1024**3
-            if allocated > 0.1:
-                free_bytes, total_bytes = torch.cuda.mem_get_info(i)
-                logger.info(f"  Pre-{context} VRAM GPU {i}: "
-                           f"{allocated:.1f}GB allocated, "
-                           f"{free_bytes/1024**3:.1f}GB free / "
-                           f"{total_bytes/1024**3:.1f}GB total")
 
 def _flush_pinned_memory_cache() -> bool:
     """Flush PyTorch's CachingHostAllocator to return pinned pages to OS.
 
-    After pinned tensors are freed (refcount → 0), their backing memory
-    goes to PyTorch's internal host allocator free list rather than back
-    to the OS. This can hold ~93-130GB of 'freed' pinned pages.
-
-    This function tries multiple API paths to flush that free list,
-    calling cudaFreeHost() on each block → VirtualFree() on Windows.
+    Freed pinned buffers may remain in PyTorch's host allocator cache.
+    This function tries available API paths to return cached pinned pages
+    to the operating system.
 
     Returns True if cache was flushed, False if no API available.
     """
@@ -1530,20 +2345,12 @@ def _flush_pinned_memory_cache() -> bool:
     for name, api_call in api_attempts:
         try:
             api_call()
-            logger.info(f"  Flushed PyTorch pinned memory (host) cache via {name}")
             return True
         except AttributeError:
-            logger.debug(f"  {name}: not found (AttributeError)")
+            pass
         except (RuntimeError, TypeError) as e:
             logger.warning(f"  {name}: call failed: {e}")
 
-    # Diagnostic: list all potentially relevant torch._C symbols
-    host_syms = [s for s in dir(torch._C) if any(
-        k in s.lower() for k in ('host', 'pin', 'cachinghost'))]
-    if host_syms:
-        logger.info(f"  Available host-related torch._C symbols: {host_syms}")
-    else:
-        logger.info("  No host/pin/cachinghost symbols found in torch._C")
 
     # Fallback: try to call via ctypes into the PyTorch shared library
     # The C++ function c10::cuda::CachingHostAllocator_emptyCache() is
@@ -1568,7 +2375,7 @@ def _flush_pinned_via_ctypes() -> bool:
     import os
 
     if sys.platform != 'win32':
-        return False  # TODO: Linux .so lookup
+        return False
 
     # Find PyTorch's CUDA shared library
     torch_lib_dir = os.path.dirname(torch.__file__)
@@ -1595,14 +2402,12 @@ def _flush_pinned_via_ctypes() -> bool:
                     func.restype = None
                     func.argtypes = []
                     func()
-                    logger.info(f"  Flushed pinned cache via ctypes: {dll_name}::{sym_name}")
                     return True
                 except (AttributeError, OSError):
                     continue
         except OSError:
             continue
 
-    logger.debug("  ctypes: could not find CachingHostAllocator_emptyCache in PyTorch DLLs")
     return False
 
 def get_instruct_model_dirs() -> List[str]:
@@ -1747,8 +2552,8 @@ class InstructModelCache:
                     unpatch_pipeline_pre_vae_cleanup(self.model)
                 except ImportError:
                     pass
-            except Exception as e:
-                logger.debug(f"VAE unpatch during cleanup: {e}")
+            except Exception:
+                pass
 
             # Step 2a: Remove external monkey-patches on submodules.
             # Other custom nodes (e.g. seedvr2_videoupscaler) may patch
@@ -2077,8 +2882,6 @@ class InstructModelCache:
 
             except Exception as e:
                 logger.warning(f"  Tensor gutting error: {e}")
-                import traceback
-                traceback.print_exc()
 
             # Step 7: Delete model and clear cache state
             del self.model
@@ -2206,11 +3009,11 @@ class HunyuanInstructLoader:
             "required": {
                 "model_name": (model_dirs, {
                     "default": model_dirs[0] if model_dirs else "",
-                    "tooltip": "Select Instruct or Instruct-Distil model folder"
+                    "tooltip": "Select the HunyuanImage3 Instruct or Instruct-Distil model folder."
                 }),
                 "force_reload": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "Force reload model even if cached"
+                    "tooltip": "Reload the model even when a compatible instance is already cached."
                 }),
             },
             "optional": {
@@ -2231,9 +3034,8 @@ class HunyuanInstructLoader:
                         "VRAM to reserve on primary GPU for inference (BF16 and INT8, "
                         "only when blocks_to_swap=0). The MoE dispatch_mask during "
                         "think_recaption can use 14-28GB (Distil) or 28-56GB (full Instruct). "
-                        "Default 30GB is auto-boosted to 40GB for full Instruct models "
-                        "(which use CFG with batch=2, doubling all inference tensors). "
-                        "Increase to 40-50 if you see OOM during generation. "
+                        "The node defaults to 8 GiB and clamps the reserve to 5 GiB on GPUs below 24 GiB. "
+                        "Increase it only when the GPU has enough headroom. "
                         "For INT8: if the model + reserve exceeds GPU memory, the model "
                         "is automatically split across GPUs. "
                         "Ignored when blocks_to_swap > 0 (block swap manages VRAM instead). "
@@ -2286,7 +3088,7 @@ class HunyuanInstructLoader:
                     "tooltip": (
                         "For BF16 with blocks_to_swap=0, keep most weights as memory-mapped "
                         "files on SSD instead of requiring 150+ GB of physical RAM. "
-                        "This is experimental and extremely slow."
+                        "This greatly reduces RAM requirements but can be extremely slow."
                     )
                 }),
                 "disk_offload_dir": ("STRING", {
@@ -2314,7 +3116,7 @@ class HunyuanInstructLoader:
         force_reload: bool = False,
         attention_impl: str = "sdpa",
         moe_impl: str = "eager",
-        vram_reserve_gb: float = 30.0,
+        vram_reserve_gb: float = 8.0,
         blocks_to_swap: int = 0,
         moe_drop_tokens: bool = True,
         vae_dtype: str = "bfloat16",
@@ -2354,8 +3156,7 @@ class HunyuanInstructLoader:
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
 
-            # Step 3: Final gc (orphan hunt removed — it was destroying
-            # other models' parameters across the process)
+            # Final garbage-collection pass after breaking cache references.
             gc.collect()
             gc.collect()
 
@@ -2744,7 +3545,7 @@ class HunyuanInstructLoader:
         logger.info("Loading tokenizer...")
         if not hasattr(model.config, "model_version"):
             model.config.model_version = "HunyuanImage-3.0"
-            logger.warning(
+            logger.info(
                 "  Compatibility fix: config.model_version was missing; "
                 "using 'HunyuanImage-3.0' for tokenizer initialization."
             )
@@ -2770,7 +3571,7 @@ class HunyuanInstructLoader:
                     legacy_ratio_builder,
                     getattr(image_processor, current_ratio_builder),
                 )
-                logger.warning(
+                logger.info(
                     "  Compatibility fix: aliased image_processor."
                     "build_img_ratio_slice_logits_proc to "
                     "build_img_ratio_slice_logits_processor."
@@ -2837,7 +3638,6 @@ class HunyuanInstructLoader:
             # The stale map would confuse accelerate and logging.
             if hasattr(model, 'hf_device_map'):
                 delattr(model, 'hf_device_map')
-                logger.debug("  Removed stale hf_device_map (block swap manages placement)")
 
             # Remove any accelerate dispatch hooks that device_map="cpu" may have installed.
             # With device_map="cpu", accelerate might install minimal hooks even though
@@ -2857,8 +3657,8 @@ class HunyuanInstructLoader:
                             pass
             except ImportError:
                 pass
-            except Exception as e:
-                logger.debug(f"  Note: could not clean accelerate hooks: {e}")
+            except Exception:
+                pass
 
         elif blocks_to_swap > 0 and not BLOCK_SWAP_AVAILABLE:
             logger.warning("Block swap requested but hunyuan_block_swap module not available!")
@@ -3153,16 +3953,16 @@ class HunyuanInstructGenerate:
             use_system_prompt_value = system_prompt
             logger.info(f"  System prompt: '{use_system_prompt_value}'")
 
-        logger.info(f"Generating image:")
-        logger.info(f"  Prompt: {prompt[:100]}...")
-        logger.info(f"  Bot task: {bot_task}")
-        logger.info(f"  Resolution: {image_size}")
-        logger.info(f"  Steps: {steps}, Seed: {seed}")
+        logger.info(
+            "Generating image: task=%s, resolution=%s, steps=%d, seed=%d",
+            bot_task, image_size, steps, seed,
+        )
+        if verbose > 0:
+            logger.info("  Prompt: %s", prompt[:200])
 
         start_time = time.time()
 
-        # Aggressive VRAM cleanup before generation - clears stale KV cache
-        # from previous runs which can hold 1-4GB of VRAM
+        # Clear stale generation state before sampling.
         _aggressive_vram_cleanup(model, context="T2I generation")
 
         # Propagate user VAE preferences to the patched decode wrapper (read
@@ -3231,7 +4031,7 @@ class HunyuanInstructGenerate:
             preview_status = "off"
             if diffusion_preview:
                 preview_status = (
-                    "disabled after error"
+                    f"disabled after error: {preview_hook.disabled_reason}"
                     if preview_hook.disabled_reason
                     else f"every {max(1, int(diffusion_preview_every))} step(s)"
                 )
@@ -3296,8 +4096,6 @@ class HunyuanInstructGenerate:
 
         except Exception as e:
             logger.error(f"Generation failed: {e}")
-            import traceback
-            traceback.print_exc()
 
             # Try to recover GPU memory
             gc.collect()
@@ -3317,15 +4115,14 @@ class HunyuanInstructGenerate:
 # =============================================================================
 
 class HunyuanInstructImageEdit:
-    """
-    Image-to-Image editing with Instruct model.
+    """Universal HunyuanImage3 T2I/I2I node with optional source preservation.
 
-    Takes an input image and an instruction to modify it.
-    Supports operations like:
-    - Adding/removing elements
-    - Style changes
-    - Background replacement
-    - Object modifications
+    Leave the source image disconnected for T2I. Connect one image for I2I.
+    A white preserve mask enables best-effort per-step latent locking and, when
+    enabled, exact final RGB restoration at the original image coordinates.
+
+    The preserve mask is not model-native inpainting. Large pose, scale, or
+    composition changes can still create visible alignment differences.
     """
 
     CATEGORY = "Hunyuan/Instruct"
@@ -3337,135 +4134,183 @@ class HunyuanInstructImageEdit:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "model": ("HUNYUAN_INSTRUCT_MODEL",),
-                "image": ("IMAGE",),
+                "model": ("HUNYUAN_INSTRUCT_MODEL", {
+                    "tooltip": "Model loaded by Hunyuan Instruct Loader."
+                }),
                 "instruction": ("STRING", {
                     "multiline": True,
-                    "default": "Change the background to a sunset scene",
-                    "tooltip": "Instruction for how to modify the image"
+                    "default": "A cinematic landscape at sunset",
+                    "tooltip": (
+                        "T2I: describe the image to create. I2I: describe the edit. "
+                        "When a preserve mask is connected, WHITE marks source areas "
+                        "to protect and BLACK remains editable."
+                    ),
                 }),
                 "bot_task": (BOT_TASK_MODES, {
                     "default": "image",
                     "tooltip": (
-                        "Controls how the model processes your edit instruction.\n"
-                        "• image: Direct edit — your instruction is applied as-is.\n"
-                        "• recaption: The model rewrites your instruction into a detailed edit description "
-                        "(preserving elements, specifying changes) then applies the edit.\n"
-                        "• think_recaption: (BEST QUALITY) The model first reasons about what to change "
-                        "and what to preserve using CoT analysis, rewrites the instruction, then edits. "
-                        "Best for complex edits like style transfer, element replacement, or multi-step changes.\n\n"
-                        "WARNING: recaption and think_recaption add several minutes of autoregressive text "
-                        "generation before the edit starts. Use 'image' for direct editing when your "
-                        "instruction is already clear."
-                    )
+                        "image = direct generation/editing and lowest memory use. "
+                        "recaption = enhance the instruction before diffusion. "
+                        "think_recaption = reasoning plus recaption; slowest and most memory hungry."
+                    ),
                 }),
                 "seed": ("INT", {
                     "default": -1,
                     "min": -1,
                     "max": 2147483647,
-                    "tooltip": "-1 for random seed"
+                    "tooltip": "Random seed. -1 chooses a new random seed for each run.",
                 }),
             },
             "optional": {
+                "image": ("IMAGE", {
+                    "tooltip": "Optional source image. Leave disconnected for T2I; connect one image for I2I."
+                }),
+                "preserve_mask": ("MASK", {
+                    "tooltip": (
+                        "Optional I2I preserve mask. WHITE protects source content; BLACK stays editable. "
+                        "This is best-effort latent locking, not model-native masked inpainting."
+                    ),
+                }),
                 "system_prompt": (SYSTEM_PROMPT_OPTIONS, {
                     "default": "dynamic",
                     "tooltip": (
-                        "System prompt guiding the model's edit behavior. "
-                        "dynamic (recommended) auto-selects the best prompt for your bot_task. "
-                        "en_unified covers all editing modes including replacement, "
-                        "addition, removal, style transfer, and text editing. "
-                        "The model understands both English and Chinese instructions natively."
-                    )
+                        "System-prompt preset. dynamic selects the preset appropriate for bot_task; "
+                        "none disables the system prompt."
+                    ),
                 }),
-                "align_output_size": ("BOOLEAN", {
+                "primary_image_controls_size": ("BOOLEAN", {
                     "default": True,
-                    "tooltip": "Match output size to input image size (ignored unless resolution=auto)"
+                    "tooltip": (
+                        "For I2I, choose a native Hunyuan bucket from the source aspect ratio and "
+                        "resize the final output back to the source image dimensions."
+                    ),
                 }),
                 "resolution": (RESOLUTION_LIST, {
                     "default": "Auto (model predicts)",
                     "tooltip": (
-                        "Output resolution. 'auto' lets the model pick (or matches input if "
-                        "align_output_size=True). Otherwise overrides with a fixed preset."
-                    )
+                        "Generation resolution/bucket. In I2I this is ignored when "
+                        "primary_image_controls_size is enabled."
+                    ),
                 }),
                 "steps": ("INT", {
                     "default": -1,
                     "min": -1,
                     "max": 100,
-                    "tooltip": (
-                        "-1 for auto (8 for Distil, 50 for full Instruct). "
-                        "Higher step counts (60–80) reduce flow-matching artifacts at 2K+ resolutions "
-                        "but generation time scales linearly — expect a much longer wait."
-                    )
+                    "tooltip": "Diffusion steps. -1 uses the model default. Fewer steps are faster; more steps take longer.",
                 }),
                 "guidance_scale": ("FLOAT", {
                     "default": -1,
                     "min": -1,
                     "max": 20.0,
                     "step": 0.5,
-                    "tooltip": "CFG scale. -1 = auto (model's recommended value, typically 2.5)"
+                    "tooltip": "Diffusion guidance scale. -1 uses the model recommendation.",
                 }),
                 "flow_shift": ("FLOAT", {
                     "default": 2.8,
                     "min": 0.0,
                     "max": 10.0,
                     "step": 0.05,
-                    "tooltip": (
-                        "Flow shift for the diffusion scheduler. Controls denoising schedule shape.\n"
-                        "Default 2.8 is balanced. Presets:\n"
-                        "  Portraits / faces: 2.0–2.5 (sharper detail).\n"
-                        "  Landscapes / illustrations: 3.5–5.0 (cleaner gradients)."
-                    )
+                    "tooltip": "Flow-matching scheduler shift. 2.8 is the default used by this node.",
                 }),
                 "max_new_tokens": ("INT", {
                     "default": 2048,
                     "min": 256,
                     "max": 8192,
                     "tooltip": (
-                        "Maximum tokens for CoT reasoning and instruction rewriting. "
-                        "Only used with recaption or think_recaption modes. "
-                        "2048 is usually sufficient."
-                    )
+                        "Maximum language-model tokens for recaption/think_recaption. "
+                        "Direct image mode normally does not need a large value."
+                    ),
                 }),
                 "verbose": ("INT", {
                     "default": 0,
                     "min": 0,
                     "max": 2,
-                    "tooltip": "Verbosity level. 0=silent (recommended), 1=info (shows full system prompt), 2=debug"
+                    "tooltip": "Upstream Hunyuan text/reasoning verbosity. 0 is recommended for normal use.",
                 }),
                 "diffusion_preview": ("BOOLEAN", {
                     "default": False,
                     "tooltip": (
-                        "Decode and display the model's denoised x0 prediction while Image Edit is running. "
-                        "Each preview performs an additional full VAE decode and can be much slower "
-                        "with BF16 CPU/disk offload."
-                    )
+                        "Show denoised live previews during diffusion. Each preview performs an extra VAE decode, "
+                        "so SSD-offloaded runs become slower. Intermediate preview decodes do not run final pre-VAE cleanup."
+                    ),
                 }),
                 "diffusion_preview_every": ("INT", {
                     "default": 5,
                     "min": 1,
                     "max": 50,
-                    "tooltip": "Show one VAE preview every N diffusion steps."
+                    "tooltip": "Update the diffusion preview every N sampling steps.",
                 }),
                 "diffusion_preview_max_size": ("INT", {
                     "default": 512,
                     "min": 128,
                     "max": 2048,
                     "step": 64,
-                    "tooltip": "Maximum width or height of the live diffusion preview."
+                    "tooltip": "Maximum width or height of the diffusion preview image.",
                 }),
-            }
+                "latent_preserve_mask": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": (
+                        "Use per-step latent locking for the WHITE preserve-mask region. "
+                        "Best for small/local edits. Large pose, scale, or composition changes can still misalign the protected area."
+                    ),
+                }),
+                "preserve_mask_expand": ("INT", {
+                    "default": 0,
+                    "min": 0,
+                    "max": 64,
+                    "tooltip": (
+                        "Grow the WHITE latent-preserve mask in source-image pixels before feathering/downsampling. "
+                        "Keep this small; large values protect surrounding areas too."
+                    ),
+                }),
+                "preserve_mask_feather": ("INT", {
+                    "default": 8,
+                    "min": 0,
+                    "max": 128,
+                    "tooltip": (
+                        "Soften the latent-preserve mask edge before it is reduced to latent resolution. "
+                        "This affects diffusion locking, not the final RGB composite."
+                    ),
+                }),
+                "preserve_mask_strength": ("FLOAT", {
+                    "default": 1.0,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": "Latent lock strength inside the WHITE mask. 1.0 applies the strongest source lock.",
+                }),
+                "final_pixel_preserve": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": (
+                        "After final VAE decode, composite source RGB pixels back under the WHITE mask. "
+                        "This preserves exact color/detail at the original coordinates, but cannot follow geometry the model moved or resized."
+                    ),
+                }),
+                "final_pixel_expand": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 64,
+                    "tooltip": "Grow the final RGB preserve mask by this many output pixels before compositing.",
+                }),
+                "final_pixel_feather": ("INT", {
+                    "default": 4,
+                    "min": 0,
+                    "max": 128,
+                    "tooltip": "Feather the final RGB composite boundary by this many output pixels.",
+                }),
+            },
         }
 
     def edit(
         self,
         model,
-        image: torch.Tensor,
         instruction: str,
-        bot_task: str = "think_recaption",
+        bot_task: str = "image",
         seed: int = -1,
+        image: Optional[torch.Tensor] = None,
+        preserve_mask: Optional[torch.Tensor] = None,
         system_prompt: str = "dynamic",
-        align_output_size: bool = True,
+        primary_image_controls_size: bool = True,
         resolution: str = "Auto (model predicts)",
         steps: int = -1,
         guidance_scale: float = -1,
@@ -3475,116 +4320,207 @@ class HunyuanInstructImageEdit:
         diffusion_preview: bool = False,
         diffusion_preview_every: int = 5,
         diffusion_preview_max_size: int = 512,
+        latent_preserve_mask: bool = True,
+        preserve_mask_expand: int = 0,
+        preserve_mask_feather: int = 8,
+        preserve_mask_strength: float = 1.0,
+        final_pixel_preserve: bool = True,
+        final_pixel_expand: int = 2,
+        final_pixel_feather: int = 4,
+        **legacy_kwargs,
     ) -> Tuple[torch.Tensor, str, str]:
-        """Edit image based on instruction."""
+        # Extra legacy keyword arguments are ignored for backward compatibility.
+        _ = legacy_kwargs
 
-        # Convert input image to temp file
-        temp_path = tensor_to_temp_path(image)
-        temp_files = [temp_path]
+        has_image = image is not None
+        source_pil = (
+            tensor_to_pil(image).convert("RGB")
+            if has_image
+            else None
+        )
+        target_size = (
+            source_pil.size
+            if source_pil is not None and primary_image_controls_size
+            else None
+        )
+
+        mask_requested = bool(
+            has_image
+            and preserve_mask is not None
+            and latent_preserve_mask
+        )
+        pixel_preserve_requested = bool(
+            has_image
+            and preserve_mask is not None
+            and final_pixel_preserve
+        )
+
+        if preserve_mask is not None and not has_image:
+            logger.warning(
+                "Preserve mask is connected in T2I mode and will be ignored."
+            )
+
+        temp_files: List[str] = []
 
         try:
-            # Get model info
-            model_info = getattr(model, "_hunyuan_info", {"default_steps": 40})
+            image_argument: Optional[str] = None
+            if has_image:
+                image_argument = tensor_to_temp_path(image)
+                temp_files.append(image_argument)
 
-            # Determine steps
+            model_info = getattr(
+                model,
+                "_hunyuan_info",
+                {"default_steps": 40},
+            )
             if steps == -1:
                 steps = model_info.get("default_steps", 40)
 
-            # Determine guidance scale - use model's recommended value when auto
             if guidance_scale < 0:
                 guidance_scale = getattr(
-                    model.generation_config, "diff_guidance_scale", 2.5
+                    model.generation_config,
+                    "diff_guidance_scale",
+                    2.5,
                 )
 
-            # Handle seed
             if seed == -1:
-                seed = torch.randint(0, 2147483647, (1,)).item()
+                seed = torch.randint(
+                    0,
+                    2147483647,
+                    (1,),
+                ).item()
 
-            # Handle system prompt selection (same logic as generate node).
-            # The upstream instruct model does system_prompt.strip() without a None guard,
-            # so we use sys_type="custom" + empty string instead of "None" to avoid crash.
             use_system_prompt_value = None
             custom_system_prompt = None
 
             if system_prompt == "dynamic":
-                resolved = DYNAMIC_PROMPT_MAP.get(bot_task, "en_unified")
+                resolved = DYNAMIC_PROMPT_MAP.get(
+                    bot_task,
+                    "en_unified",
+                )
                 if resolved == "None":
                     use_system_prompt_value = "custom"
                     custom_system_prompt = ""
-                    logger.info(f"  Dynamic system prompt: disabled (for bot_task='{bot_task}')")
                 else:
                     use_system_prompt_value = resolved
-                    logger.info(f"  Dynamic system prompt: '{resolved}' (for bot_task='{bot_task}')")
             elif system_prompt == "none":
                 use_system_prompt_value = "custom"
                 custom_system_prompt = ""
-                logger.info(f"  System prompt: disabled (none)")
             else:
                 use_system_prompt_value = system_prompt
-                logger.info(f"  System prompt: '{use_system_prompt_value}'")
 
-            logger.info(f"Editing image:")
-            logger.info(f"  Instruction: {instruction[:100]}...")
-            logger.info(f"  Bot task: {bot_task}")
-            logger.info(f"  Steps: {steps}, Seed: {seed}")
+            res_mode, height, width = parse_resolution(resolution)
+            if source_pil is not None and primary_image_controls_size:
+                _, bucket_width, bucket_height, _ = _resolve_official_source_bucket(
+                    model,
+                    source_pil,
+                )
+                image_size = f"{bucket_height}x{bucket_width}"
+                infer_align_image_size = False
+            elif res_mode == "auto":
+                image_size = "auto"
+                infer_align_image_size = False
+            else:
+                image_size = f"{height}x{width}"
+                infer_align_image_size = False
+
+            operation = "I2I" if has_image else "T2I"
+
+            logger.info(
+                "%s: %d step(s), seed %d, preserve mask %s, final RGB preserve %s, preview %s.",
+                operation,
+                steps,
+                seed,
+                "on" if mask_requested else "off",
+                "on" if pixel_preserve_requested else "off",
+                "on" if diffusion_preview else "off",
+            )
 
             start_time = time.time()
+            _aggressive_vram_cleanup(
+                model,
+                context="universal generation",
+            )
 
-            # Aggressive VRAM cleanup before image edit - clears stale KV cache
-            _aggressive_vram_cleanup(model, context="image edit")
-
-            logger.info(f"Starting image edit with bot_task='{bot_task}' "
-                        f"(this may take several minutes for recaption modes)...")
-
-            # Set generation_config attributes directly — upstream reads from
-            # generation_config, not from kwargs.
             model.generation_config.diff_infer_steps = steps
             model.generation_config.diff_guidance_scale = guidance_scale
             model.generation_config.flow_shift = flow_shift
 
-            # Call model's generate_image with input image
-            # NOTE: No torch.inference_mode() — conflicts with accelerate hooks
-            res_mode, height, width = parse_resolution(resolution)
-            if res_mode == "auto":
-                image_size = "auto"
-            else:
-                image_size = f"{height}x{width}"
-            logger.info(f"  Resolution: {image_size}")
-            with _HunyuanDiffusionPreview(
-                model=model,
-                enabled=diffusion_preview,
-                total_steps=steps,
-                every_steps=diffusion_preview_every,
-                max_size=diffusion_preview_max_size,
-            ) as preview_hook:
-                result = model.generate_image(
-                    prompt=instruction,
-                    image=temp_path,  # Single image path
-                    seed=seed,
-                    image_size=image_size,
-                    use_system_prompt=use_system_prompt_value,
-                    system_prompt=custom_system_prompt,
-                    bot_task=bot_task,
-                    infer_align_image_size=align_output_size and image_size == "auto",
-                    max_new_tokens=max_new_tokens,
-                    verbose=verbose,
-                )
+            preview_enabled = bool(diffusion_preview)
 
-            # Handle return value
+            with _HunyuanLatentPreserveMask(
+                model=model,
+                enabled=mask_requested,
+                source_image=source_pil,
+                preserve_mask=preserve_mask,
+                expand_px=preserve_mask_expand,
+                feather_px=preserve_mask_feather,
+                strength=preserve_mask_strength,
+            ) as preserve_hook:
+                with _HunyuanDiffusionPreview(
+                    model=model,
+                    enabled=preview_enabled,
+                    total_steps=steps,
+                    every_steps=diffusion_preview_every,
+                    max_size=diffusion_preview_max_size,
+                    target_size=target_size,
+                    clean_latent_postprocessor=(
+                        preserve_hook.apply_clean_preview
+                        if mask_requested
+                        else None
+                    ),
+                ) as preview_hook:
+                    result = model.generate_image(
+                        prompt=instruction,
+                        image=image_argument,
+                        seed=seed,
+                        image_size=image_size,
+                        use_system_prompt=use_system_prompt_value,
+                        system_prompt=custom_system_prompt,
+                        bot_task=bot_task,
+                        infer_align_image_size=infer_align_image_size,
+                        max_new_tokens=max_new_tokens,
+                        verbose=verbose,
+                    )
+
             if isinstance(result, tuple) and len(result) == 2:
                 cot_text, samples = result
             else:
                 cot_text = ""
-                samples = [result] if isinstance(result, Image.Image) else result
+                samples = (
+                    [result]
+                    if isinstance(result, Image.Image)
+                    else result
+                )
 
-            # Convert PIL to tensor
-            if samples and len(samples) > 0:
-                pil_image = samples[0]
-                image_tensor = pil_to_tensor(pil_image)
-            else:
+            if not samples:
                 raise RuntimeError("No image generated")
 
+            pil_image = samples[0].convert("RGB")
+            if target_size is not None and pil_image.size != target_size:
+                pil_image = pil_image.resize(
+                    target_size,
+                    Image.Resampling.LANCZOS,
+                )
+
+            pixel_preserve_status = "off"
+            if pixel_preserve_requested:
+                pil_image, pixel_coverage = _apply_final_pixel_preserve(
+                    generated_image=pil_image,
+                    source_image=source_pil,
+                    preserve_mask=preserve_mask,
+                    expand_px=final_pixel_expand,
+                    feather_px=final_pixel_feather,
+                )
+                pixel_preserve_status = (
+                    f"active ({pixel_coverage * 100.0:.1f}% weighted coverage, "
+                    f"expand {int(final_pixel_expand)} px, "
+                    f"feather {int(final_pixel_feather)} px)"
+                )
+
+            image_tensor = pil_to_tensor(pil_image)
             elapsed = time.time() - start_time
+
             preview_status = "off"
             if diffusion_preview:
                 preview_status = (
@@ -3592,14 +4528,27 @@ class HunyuanInstructImageEdit:
                     if preview_hook.disabled_reason
                     else f"every {max(1, int(diffusion_preview_every))} step(s)"
                 )
+
+            mask_status = "off"
+            if mask_requested:
+                mask_status = (
+                    f"disabled: {preserve_hook.disabled_reason}"
+                    if preserve_hook.disabled_reason
+                    else (
+                        "active"
+                    )
+                )
+
+            verb = "Edited" if has_image else "Generated"
             status = (
-                f"Edited in {elapsed:.1f}s | Seed: {seed} | Steps: {steps} | "
-                f"Mode: {bot_task} | Diffusion preview: {preview_status}"
+                f"{verb} in {elapsed:.1f}s | Operation: {operation} | "
+                f"Seed: {seed} | Steps: {steps} | "
+                f"Latent mask: {mask_status} | "
+                f"Final pixel preserve: {pixel_preserve_status} | "
+                f"Diffusion preview: {preview_status}"
             )
+            logger.info("%s complete: %.1fs", operation, elapsed)
 
-            logger.info(f"Edit complete: {elapsed:.1f}s")
-
-            # CRITICAL: Clear KV cache after generation to prevent OOM/stale state on next run
             if SHARED_UTILS_AVAILABLE and clear_generation_cache:
                 clear_generation_cache(model)
             gc.collect()
@@ -3607,62 +4556,51 @@ class HunyuanInstructImageEdit:
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
 
-            return (image_tensor, cot_text or "", status)
+            return image_tensor, cot_text or "", status
 
-        except torch.cuda.OutOfMemoryError as e:
-            logger.error(f"CUDA Out of Memory during image edit: {e}")
+        except torch.cuda.OutOfMemoryError as exc:
+            logger.error(
+                "CUDA Out of Memory during universal generation: %s",
+                exc,
+            )
             gc.collect()
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                logger.warning("Could not clear CUDA cache after OOM")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-            error_msg = (
-                f"Out of GPU memory during '{bot_task}' image edit. "
-                f"Image editing concatenates image tokens + text tokens, making the "
-                f"MoE dispatch_mask much larger (O(N²)). "
+            empty_image = torch.zeros(
+                (1, 64, 64, 3),
+                dtype=torch.float32,
             )
-            is_cfg_model = not getattr(model.config, 'cfg_distilled', True)
-            if is_cfg_model:
-                error_msg += (
-                    f"This is a full Instruct model (CFG batch=2) — all inference "
-                    f"tensors are DOUBLED. For image edit with '{bot_task}', "
-                    f"dispatch_mask can exceed 30GB. "
-                )
-            error_msg += (
-                f"Try: (1) Increase blocks_to_swap in the Loader "
-                f"({'to 10-15 for INT8 CFG' if is_cfg_model else 'works for NF4, INT8, and BF16'}), "
-                f"(2) Use bot_task='image' (much lower dispatch memory), "
-                f"(3) Use Instruct-Distil, (4) Reduce max_new_tokens, "
-                f"(5) Increase vram_reserve_gb in the Loader."
+            return (
+                empty_image,
+                "",
+                "Error: out of GPU memory during universal generation.",
             )
-            empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
-            return (empty_image, "", f"Error: {error_msg}")
 
-        except Exception as e:
-            logger.error(f"Image edit failed: {e}")
-            import traceback
-            traceback.print_exc()
+        except Exception as exc:
+            logger.error(
+                "Universal Hunyuan generation failed: %s",
+                exc,
+            )
 
             gc.collect()
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                logger.warning("Could not clear CUDA cache after error")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-            empty_image = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
-            return (empty_image, "", f"Error: {str(e)}")
+            empty_image = torch.zeros(
+                (1, 64, 64, 3),
+                dtype=torch.float32,
+            )
+            return empty_image, "", f"Error: {str(exc)}"
 
         finally:
-            # Clean up temp files
             cleanup_temp_files(temp_files)
 
 
 # =============================================================================
 # Node: HunyuanInstructMultiFusion
 # =============================================================================
+
 
 class HunyuanInstructMultiFusion:
     """
@@ -3872,12 +4810,12 @@ class HunyuanInstructMultiFusion:
             else:
                 image_size = f"{height}x{width}"  # HxW format for HunyuanImage3 API
 
-            logger.info(f"Multi-image fusion:")
-            logger.info(f"  Instruction: {instruction[:100]}...")
-            logger.info(f"  Number of images: {len(image_paths)}")
-            logger.info(f"  Bot task: {bot_task}")
-            logger.info(f"  Resolution: {image_size}")
-            logger.info(f"  Steps: {steps}, Seed: {seed}")
+            logger.info(
+                "Multi-image fusion: %d image(s), task=%s, resolution=%s, steps=%d, seed=%d",
+                len(image_paths), bot_task, image_size, steps, seed,
+            )
+            if verbose > 0:
+                logger.info("  Instruction: %s", instruction[:200])
 
             start_time = time.time()
 
@@ -3968,8 +4906,6 @@ class HunyuanInstructMultiFusion:
 
         except Exception as e:
             logger.error(f"Multi-image fusion failed: {e}")
-            import traceback
-            traceback.print_exc()
 
             gc.collect()
             try:
@@ -4030,8 +4966,12 @@ class HunyuanInstructTiledRefine:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "model": ("HUNYUAN_INSTRUCT_MODEL",),
-                "image": ("IMAGE",),
+                "model": ("HUNYUAN_INSTRUCT_MODEL", {
+                    "tooltip": "Model loaded by Hunyuan Instruct Loader."
+                }),
+                "image": ("IMAGE", {
+                    "tooltip": "Input image to enlarge and refine tile by tile."
+                }),
                 "instruction": ("STRING", {
                     "multiline": True,
                     "default": (
@@ -4080,6 +5020,7 @@ class HunyuanInstructTiledRefine:
                     "min": 0.0,
                     "max": 10.0,
                     "step": 0.05,
+                    "tooltip": "Flow-matching scheduler shift for each tile. 2.8 matches the node default.",
                 }),
                 "feather": ("INT", {
                     "default": 128,
@@ -4166,53 +5107,11 @@ class HunyuanInstructTiledRefine:
         height: int,
     ) -> Tuple[str, int, int]:
         """Return the exact or nearest supported native model bucket."""
-        exact = []
-        candidates = []
-
-        target_ratio = max(width, 1) / max(height, 1)
-        target_area = max(width * height, 1)
-
-        for label, value in INSTRUCT_RESOLUTION_PRESETS.items():
-            if value == "auto":
-                continue
-
-            candidate_h, candidate_w = value
-            if candidate_w == width and candidate_h == height:
-                exact.append((label, candidate_w, candidate_h))
-                continue
-
-            candidate_ratio = candidate_w / candidate_h
-            candidate_area = candidate_w * candidate_h
-            score = (
-                abs(math.log(candidate_ratio / target_ratio)) * 4.0
-                + abs(math.log(candidate_area / target_area))
-            )
-            candidates.append(
-                (score, label, candidate_w, candidate_h)
-            )
-
-        if exact:
-            return exact[0]
-
-        if not candidates:
-            return (
-                "1024x1024 (1:1 Square)",
-                1024,
-                1024,
-            )
-
-        _, label, candidate_w, candidate_h = min(
-            candidates,
-            key=lambda item: item[0],
-        )
-        logger.warning(
-            "Tiled refine input %dx%d is not an exact native bucket; "
-            "using nearest tile bucket %s.",
+        return _nearest_native_resolution(
             width,
             height,
-            label,
+            log_context="Tiled refine input",
         )
-        return label, candidate_w, candidate_h
 
     @staticmethod
     def _blend_mask_rect(
@@ -4316,34 +5215,15 @@ class HunyuanInstructTiledRefine:
         if max_tiles > 0:
             tile_plan = tile_plan[: min(max_tiles, planned_count)]
 
-        logger.warning("=" * 72)
-        logger.warning("TILED HIGH-RES REFINEMENT")
-        logger.warning(
-            "  Input: %dx%d; multiplier: %s; output: %dx%d",
-            base_width,
-            base_height,
-            scale_multiplier,
-            target_width,
-            target_height,
+        logger.info(
+            "Tiled refine: %dx%d -> %dx%d, grid %dx%d, processing %d/%d tile(s), %d step(s) each.",
+            base_width, base_height, target_width, target_height,
+            grid_count, grid_count, len(tile_plan), planned_count, tile_steps,
         )
-        logger.warning(
-            "  Automatic grid: %dx%d (%d total tiles); "
-            "native tile bucket: %s",
-            grid_count,
-            grid_count,
-            planned_count,
-            native_label,
-        )
-        logger.warning(
-            "  This run will process %d tile(s), %d diffusion step(s) each.",
-            len(tile_plan),
-            tile_steps,
-        )
-        if max_tiles == 0:
+        if max_tiles == 0 and planned_count >= 16:
             logger.warning(
-                "  Full-grid mode can take several hours with BF16 SSD offload."
+                "Full-grid tiled refinement can take several hours with BF16 SSD offload."
             )
-        logger.warning("=" * 72)
 
         accum = np.zeros_like(base_np, dtype=np.float32)
         weights = np.zeros(
@@ -4369,7 +5249,6 @@ class HunyuanInstructTiledRefine:
                 (preview_width, preview_height),
                 Image.Resampling.BILINEAR,
             )
-
         start_time = time.time()
 
         for tile_index, (x0, x1, y0, y1) in enumerate(tile_plan):
@@ -4401,20 +5280,6 @@ class HunyuanInstructTiledRefine:
             crop_width = right - left
             crop_height = bottom - top
 
-            logger.info(
-                "Tiled refine %d/%d: cell=(%d,%d)-(%d,%d), "
-                "context crop=%dx%d, native bucket=%s",
-                tile_index + 1,
-                len(tile_plan),
-                x0,
-                y0,
-                x1,
-                y1,
-                crop_width,
-                crop_height,
-                native_label,
-            )
-
             base_crop_np = base_np[top:bottom, left:right]
             base_crop = Image.fromarray(
                 np.clip(base_crop_np * 255.0, 0, 255).astype(np.uint8),
@@ -4434,7 +5299,7 @@ class HunyuanInstructTiledRefine:
                 bot_task="image",
                 seed=tile_seed,
                 system_prompt="dynamic",
-                align_output_size=False,
+                primary_image_controls_size=False,
                 resolution=native_label,
                 steps=int(tile_steps),
                 guidance_scale=float(guidance_scale),
@@ -4682,8 +5547,8 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "HunyuanInstructLoader": "Hunyuan Instruct Loader",
     "HunyuanInstructGenerate": "Hunyuan Instruct Generate",
-    "HunyuanInstructImageEdit": "Hunyuan Instruct Image Edit",
-    "HunyuanInstructMultiFusion": "Hunyuan Instruct Multi-Image Fusion",
+    "HunyuanInstructImageEdit": "Hunyuan Instruct Generate / Edit",
+    "HunyuanInstructMultiFusion": "Hunyuan Instruct Multi-Image Fusion (Legacy)",
     "HunyuanInstructTiledRefine": "Hunyuan Instruct Tiled Refine",
     "HunyuanInstructUnload": "Hunyuan Instruct Unload",
 }
